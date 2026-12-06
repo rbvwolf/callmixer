@@ -2,7 +2,7 @@ import {
   AUDIO_LIMITS,
   STORAGE_LIMITS,
   type CallMixerPlatform,
-  type StorageSchemaV1,
+  type StoredVolumeMap,
   type StoredParticipantPref,
 } from './types';
 
@@ -55,15 +55,22 @@ export async function hashParticipantKey(
   return hex;
 }
 
-function clampVolume(volume: number): number {
-  if (!Number.isFinite(volume)) return AUDIO_LIMITS.DEFAULT_VOLUME;
-  return Math.min(AUDIO_LIMITS.MAX_VOLUME, Math.max(AUDIO_LIMITS.MIN_VOLUME, volume));
+function clampGain(gain: number): number {
+  if (!Number.isFinite(gain)) return AUDIO_LIMITS.DEFAULT_GAIN;
+  return Math.min(AUDIO_LIMITS.MAX_GAIN, Math.max(AUDIO_LIMITS.MIN_GAIN, gain));
 }
 
-function isValidSchema(value: unknown): value is StorageSchemaV1 {
-  if (typeof value !== 'object' || value === null) return false;
-  const obj = value as Record<string, unknown>;
-  return obj.version === 1 && typeof obj.entries === 'object' && obj.entries !== null;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isValidStoredPref(value: unknown): value is StoredParticipantPref {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.gain === 'number' &&
+    typeof value.muted === 'boolean' &&
+    typeof value.lastSeen === 'number'
+  );
 }
 
 export class ParticipantStorage {
@@ -93,24 +100,18 @@ export class ParticipantStorage {
     const raw = await this.backend.get(STORAGE_LIMITS.STORAGE_KEY);
     this.cache.clear();
 
-    if (isValidSchema(raw)) {
-      const sorted = Object.entries(raw.entries)
-        .filter(([, entry]) => {
-          return (
-            typeof entry === 'object' &&
-            entry !== null &&
-            typeof entry.volume === 'number' &&
-            typeof entry.muted === 'boolean' &&
-            typeof entry.updatedAt === 'number'
-          );
-        })
-        .sort(([, a], [, b]) => a.updatedAt - b.updatedAt);
+    if (isRecord(raw)) {
+      const sorted = Object.entries(raw)
+        .filter((pair): pair is [string, StoredParticipantPref] => isValidStoredPref(pair[1]))
+        .sort(([, a], [, b]) => a.lastSeen - b.lastSeen);
 
       for (const [hashedKey, entry] of sorted) {
+        const gain = clampGain(entry.gain);
+        if (gain === AUDIO_LIMITS.DEFAULT_GAIN && !entry.muted) continue;
         this.cache.set(hashedKey, {
-          volume: clampVolume(entry.volume),
+          gain,
           muted: entry.muted,
-          updatedAt: entry.updatedAt,
+          lastSeen: entry.lastSeen,
         });
       }
       this.evictIfNeeded();
@@ -131,7 +132,7 @@ export class ParticipantStorage {
     // Touch entry to refresh LRU recency.
     const refreshed: StoredParticipantPref = {
       ...existing,
-      updatedAt: this.now(),
+      lastSeen: this.now(),
     };
     this.cache.delete(hashedKey);
     this.cache.set(hashedKey, refreshed);
@@ -141,14 +142,25 @@ export class ParticipantStorage {
   async set(
     platform: CallMixerPlatform,
     rawParticipantKey: string,
-    pref: { volume: number; muted: boolean },
-  ): Promise<StoredParticipantPref> {
+    pref: { gain: number; muted: boolean },
+  ): Promise<StoredParticipantPref | null> {
     await this.load();
     const hashedKey = await hashParticipantKey(platform, rawParticipantKey);
+    const gain = clampGain(pref.gain);
+    const muted = Boolean(pref.muted);
+
+    // Persist only non-default entries; resetting to 100% deletes the key.
+    if (gain === AUDIO_LIMITS.DEFAULT_GAIN && !muted) {
+      if (this.cache.delete(hashedKey)) {
+        this.scheduleFlush();
+      }
+      return null;
+    }
+
     const entry: StoredParticipantPref = {
-      volume: clampVolume(pref.volume),
-      muted: Boolean(pref.muted),
-      updatedAt: this.now(),
+      gain,
+      muted,
+      lastSeen: this.now(),
     };
 
     this.cache.delete(hashedKey);
@@ -168,6 +180,13 @@ export class ParticipantStorage {
     this.scheduleFlush();
   }
 
+  async clearAll(): Promise<void> {
+    await this.load();
+    if (this.cache.size === 0) return;
+    this.cache.clear();
+    this.scheduleFlush();
+  }
+
   get size(): number {
     return this.cache.size;
   }
@@ -180,15 +199,10 @@ export class ParticipantStorage {
     if (!this.dirty) return;
     this.dirty = false;
 
-    const entries: Record<string, StoredParticipantPref> = {};
+    const payload: StoredVolumeMap = {};
     for (const [key, value] of this.cache.entries()) {
-      entries[key] = value;
+      payload[key] = value;
     }
-
-    const payload: StorageSchemaV1 = {
-      version: 1,
-      entries,
-    };
     await this.backend.set(STORAGE_LIMITS.STORAGE_KEY, payload);
   }
 

@@ -1,58 +1,59 @@
 export type CallMixerPlatform = 'google-meet' | 'ms-teams';
 
-export type AudioEngineStatus = 'idle' | 'suspended' | 'running' | 'closed';
+export type PlatformAudioMode = 'multi-slot-csrc' | 'single-mixed-csrc';
 
-export interface TrackDescriptor {
-  trackId: string;
+export type AudioEngineStatus = 'idle' | 'suspended' | 'running' | 'closed' | 'interrupted';
+
+export interface AudioSlotState {
+  slotId: string;
   streamId: string;
   mid: string | null;
   pcId: string;
+  csrc: number | null;
+  audioLevel: number;
+  gain: number;
   muted: boolean;
-  volume: number;
   remoteMuted: boolean;
 }
 
-export interface StoredParticipantPref {
-  volume: number;
-  muted: boolean;
-  updatedAt: number;
-}
-
-export interface StorageSchemaV1 {
-  version: 1;
-  entries: Record<string, StoredParticipantPref>;
-}
-
-export interface AudioSnapshot {
+export interface EngineStatusSnapshot {
+  mode: PlatformAudioMode;
   status: AudioEngineStatus;
-  tracks: TrackDescriptor[];
+  activeTrackCount: number;
+  suspended: boolean;
 }
+
+export interface StoredParticipantPref {
+  gain: number;
+  muted: boolean;
+  lastSeen: number;
+}
+
+export type StoredVolumeMap = Record<string, StoredParticipantPref>;
 
 export type MainToIsolatedMessage =
   | { type: 'BRIDGE_READY'; timestamp: number }
-  | { type: 'AUDIO_STATE_CHANGED'; status: AudioEngineStatus }
-  | { type: 'TRACK_ADDED'; track: TrackDescriptor }
-  | { type: 'TRACK_REMOVED'; trackId: string }
-  | { type: 'TRACK_UPDATED'; track: TrackDescriptor }
-  | { type: 'SNAPSHOT_RESPONSE'; snapshot: AudioSnapshot };
+  | { type: 'ENGINE_STATUS'; status: EngineStatusSnapshot }
+  | { type: 'AUDIO_SLOTS_UPDATE'; slots: AudioSlotState[] };
 
 export type IsolatedToMainMessage =
   | { type: 'PING' }
-  | { type: 'REQUEST_SNAPSHOT' }
+  | { type: 'REQUEST_STATUS' }
   | { type: 'RESUME_AUDIO' }
-  | { type: 'SET_TRACK_VOLUME'; trackId: string; volume: number }
-  | { type: 'SET_TRACK_MUTE'; trackId: string; muted: boolean }
-  | { type: 'RESET_TRACK'; trackId: string };
+  | { type: 'SET_SLOT_GAIN'; slotId: string; gain: number; muted: boolean }
+  | { type: 'SET_CSRC_GAIN'; csrc: number; gain: number; muted: boolean }
+  | { type: 'RESET_ALL' };
 
 export const AUDIO_LIMITS = {
-  MIN_VOLUME: 0,
-  DEFAULT_VOLUME: 1,
-  MAX_VOLUME: 2,
+  MIN_GAIN: 0,
+  DEFAULT_GAIN: 1,
+  MAX_GAIN: 2,
   RAMP_TIME_CONSTANT_SEC: 0.015,
+  CSRC_POLL_INTERVAL_MS: 100,
 } as const;
 
 export const STORAGE_LIMITS = {
-  STORAGE_KEY: 'callmixer:prefs:v1',
+  STORAGE_KEY: 'cm_volumes_v1',
   MAX_ENTRIES: 500,
   WRITE_DEBOUNCE_MS: 200,
 } as const;
