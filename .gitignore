@@ -1,5 +1,6 @@
 *.md
 !README.md
+docs/
 node_modules/
 .wxt/
 .output/
