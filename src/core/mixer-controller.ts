@@ -13,6 +13,7 @@ import { CsrcCorrelator } from './correlator';
 import type { ParticipantStorage } from './storage';
 import {
   AUDIO_LIMITS,
+  type AudioSlotState,
   type EngineStatusSnapshot,
   type IsolatedToMainMessage,
   type MainToIsolatedMessage,
@@ -53,6 +54,7 @@ export class MixerController {
   private readonly storageKeyByParticipant = new Map<string, string>();
   private readonly hydratedParticipants = new Set<string>();
   private readonly userEditedParticipants = new Set<string>();
+  private readonly lastSlotsById = new Map<string, AudioSlotState>();
 
   private engineStatus: EngineStatusSnapshot | null = null;
   private unsubscribeBridge: (() => void) | null = null;
@@ -130,6 +132,7 @@ export class MixerController {
     this.adapter.stop();
     this.menu.destroy();
     this.bridge.destroy();
+    this.lastSlotsById.clear();
     void this.storage.flush();
   }
 
@@ -149,6 +152,10 @@ export class MixerController {
         this.syncOpenMenuNotice();
         break;
       case 'AUDIO_SLOTS_UPDATE':
+        this.lastSlotsById.clear();
+        for (const slot of message.slots) {
+          this.lastSlotsById.set(slot.slotId, slot);
+        }
         this.correlator.updateSlots(message.slots);
         this.applySingleSlotFallbackIfReady();
         this.syncOpenMenuNotice();
@@ -237,14 +244,30 @@ export class MixerController {
     for (const [participantId, pref] of this.prefsByParticipant.entries()) {
       const target = this.correlator.resolveAudioTarget(participantId);
       if (target.kind === 'single-slot') {
-        this.bridge.send({
-          type: 'SET_SLOT_GAIN',
-          slotId: target.slotId,
-          gain: pref.gain,
-          muted: pref.muted,
-        });
+        this.sendSlotGainIfChanged(target.slotId, pref);
+      } else if (target.kind === 'all-slots') {
+        for (const slotId of target.slotIds) {
+          this.sendSlotGainIfChanged(slotId, pref);
+        }
       }
     }
+  }
+
+  private sendSlotGainIfChanged(slotId: string, pref: VolumePreference): void {
+    const current = this.lastSlotsById.get(slotId);
+    if (
+      current &&
+      Math.abs(current.gain - pref.gain) < 0.0005 &&
+      current.muted === pref.muted
+    ) {
+      return;
+    }
+    this.bridge.send({
+      type: 'SET_SLOT_GAIN',
+      slotId,
+      gain: pref.gain,
+      muted: pref.muted,
+    });
   }
 
   private readonly handleContextMenu = (event: MouseEvent): void => {
@@ -372,6 +395,18 @@ export class MixerController {
         gain: pref.gain,
         muted: pref.muted,
       });
+      return;
+    }
+
+    if (target.kind === 'all-slots') {
+      for (const slotId of target.slotIds) {
+        this.bridge.send({
+          type: 'SET_SLOT_GAIN',
+          slotId,
+          gain: pref.gain,
+          muted: pref.muted,
+        });
+      }
     }
   }
 

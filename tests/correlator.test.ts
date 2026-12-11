@@ -162,6 +162,44 @@ describe('CsrcCorrelator', () => {
       slotId: 'slot-0',
     });
 
+    // Multi-slot 1-on-1 fallback (Meet allocates 3 audio slots; 1 unmuted, 2 remoteMuted)
+    const multiSlotFallback = new CsrcCorrelator();
+    multiSlotFallback.updateParticipants(
+      [makeParticipant('p1', { isRemoteMuted: false })],
+      1000,
+    );
+    multiSlotFallback.updateSlots(
+      [
+        makeSlot('slot-3', { mid: '3', csrc: null, remoteMuted: false }),
+        makeSlot('slot-4', { mid: '4', csrc: null, remoteMuted: true }),
+        makeSlot('slot-5', { mid: '5', csrc: null, remoteMuted: true }),
+      ],
+      1000,
+    );
+    expect(multiSlotFallback.resolveAudioTarget('p1')).toEqual({
+      kind: 'single-slot',
+      slotId: 'slot-3',
+    });
+
+    // Multi-slot 1-on-1 fallback when 2 slots are unmuted (e.g. Meet mid=3,4 unmuted)
+    const twoUnmutedFallback = new CsrcCorrelator();
+    twoUnmutedFallback.updateParticipants(
+      [makeParticipant('p1', { isRemoteMuted: false })],
+      1000,
+    );
+    twoUnmutedFallback.updateSlots(
+      [
+        makeSlot('slot-3', { mid: '3', csrc: null, remoteMuted: false }),
+        makeSlot('slot-4', { mid: '4', csrc: null, remoteMuted: false }),
+        makeSlot('slot-5', { mid: '5', csrc: null, remoteMuted: true }),
+      ],
+      1000,
+    );
+    expect(twoUnmutedFallback.resolveAudioTarget('p1')).toEqual({
+      kind: 'all-slots',
+      slotIds: ['slot-3', 'slot-4'],
+    });
+
     // 1-on-1 instant CSRC bind when a CSRC appears
     const onMappingResolved = vi.fn();
     const instantCorrelator = new CsrcCorrelator({ onMappingResolved });

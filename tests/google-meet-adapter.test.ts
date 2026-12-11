@@ -4,7 +4,18 @@ import { GoogleMeetAdapter } from '../src/adapters/google-meet';
 
 class FakeNode {
   public parentElement: FakeElement | null = null;
-  public textContent: string | null = null;
+  public get textContent(): string | null {
+    if (this.childNodes.length === 0) {
+      return this._textContent;
+    }
+    return this.childNodes.map((child) => child.textContent ?? '').join('');
+  }
+
+  public set textContent(value: string | null) {
+    this._textContent = value;
+  }
+
+  private _textContent: string | null = null;
   public readonly childNodes: FakeNode[] = [];
 
   public appendChild<T extends FakeNode>(child: T): T {
@@ -406,10 +417,22 @@ describe('GoogleMeetAdapter', () => {
       isSpeaking: false,
     });
 
-    // Trigger style/class mutation inside [data-is-muted="false"]
+    // Single style mutation is ignored as anti-noise burst filter
     const observer = FakeMutationObserver.instances[0];
     expect(observer).toBeDefined();
     nowMs = 1100;
+    observer?.trigger([
+      {
+        type: 'attributes',
+        attributeName: 'style',
+        target: waveBar as unknown as Node,
+      },
+    ]);
+    vi.advanceTimersByTime(100);
+    expect(emissions).toHaveLength(1);
+
+    // Second style mutation within 450ms burst window activates speaking pulse
+    nowMs = 1150;
     observer?.trigger([
       {
         type: 'attributes',
@@ -433,6 +456,68 @@ describe('GoogleMeetAdapter', () => {
     expect(afterDecay?.find((p) => p.participantId === 'p-pulse')).toMatchObject({
       isRemoteMuted: false,
       isSpeaking: false,
+    });
+
+    adapter.stop();
+  });
+
+  it('detects Meet 2026 self tiles via aria-label or (Siz) suffix and remote mute via aria-label', () => {
+    const doc = new FakeDocument();
+
+    const selfByAria = doc.createElement('div', {
+      'data-participant-id': 'self-aria',
+    });
+    const micBtn = doc.createElement('button', {
+      'aria-label': 'Mikrofonunuz',
+    });
+    selfByAria.appendChild(micBtn);
+    doc.body.appendChild(selfByAria);
+
+    const selfBySuffix = doc.createElement('div', {
+      'data-participant-id': 'self-suffix',
+    });
+    const suffixSpan = doc.createElement('span');
+    suffixSpan.appendChild(doc.createTextNode('Muhammet (Siz)'));
+    selfBySuffix.appendChild(suffixSpan);
+    doc.body.appendChild(selfBySuffix);
+
+    const remoteMutedByAria = doc.createElement('div', {
+      'data-participant-id': 'remote-aria-muted',
+      'data-participant-name': 'Zeynep',
+    });
+    remoteMutedByAria.appendChild(
+      doc.createElement('button', {
+        'aria-label': 'Zeynep adlı kullanıcının mikrofonunun sesini açamazsınız',
+      }),
+    );
+    doc.body.appendChild(remoteMutedByAria);
+
+    const adapter = new GoogleMeetAdapter({
+      root: doc as unknown as ParentNode,
+    });
+
+    expect(
+      adapter.resolveParticipantFromTarget(micBtn as unknown as EventTarget),
+    ).toBeNull();
+    expect(
+      adapter.resolveParticipantFromTarget(suffixSpan as unknown as EventTarget),
+    ).toBeNull();
+
+    const emissions: ParticipantSnapshot[][] = [];
+    adapter.start({
+      onParticipantsChange: (list) => {
+        emissions.push(list);
+      },
+    });
+
+    const initial = emissions[0];
+    expect(initial?.find((p) => p.participantId === 'self-aria')?.isSelf).toBe(true);
+    expect(initial?.find((p) => p.participantId === 'self-suffix')?.isSelf).toBe(true);
+    expect(
+      initial?.find((p) => p.participantId === 'remote-aria-muted'),
+    ).toMatchObject({
+      isSelf: false,
+      isRemoteMuted: true,
     });
 
     adapter.stop();

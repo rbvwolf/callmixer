@@ -4,6 +4,7 @@ import type { AudioSlotState } from './types';
 export type ResolvedAudioTarget =
   | { readonly kind: 'csrc'; readonly csrc: number }
   | { readonly kind: 'single-slot'; readonly slotId: string }
+  | { readonly kind: 'all-slots'; readonly slotIds: readonly string[] }
   | { readonly kind: 'unmapped' };
 
 export interface CsrcCorrelatorOptions {
@@ -113,12 +114,26 @@ export class CsrcCorrelator {
     // Fallback for 1-on-1 calls where WebRTC does not populate CSRC headers.
     if (
       this.remoteParticipants.size === 1 &&
-      this.remoteParticipants.has(participantId) &&
-      this.slots.length === 1
+      this.remoteParticipants.has(participantId)
     ) {
-      const onlySlot = this.slots[0];
-      if (onlySlot && onlySlot.csrc === null) {
-        return { kind: 'single-slot', slotId: onlySlot.slotId };
+      if (this.slots.length === 1) {
+        const onlySlot = this.slots[0];
+        if (onlySlot && onlySlot.csrc === null) {
+          return { kind: 'single-slot', slotId: onlySlot.slotId };
+        }
+      } else if (this.slots.length > 1) {
+        // Meet allocates 3 audio slots; in a 1-on-1 call only 1 slot is usually unmuted,
+        // though 2+ slots can initially report unmuted or all 3 can start muted.
+        const unmutedSlots = this.slots.filter((slot) => !slot.remoteMuted);
+        const soleUnmutedSlot = unmutedSlots[0];
+        if (unmutedSlots.length === 1 && soleUnmutedSlot) {
+          return { kind: 'single-slot', slotId: soleUnmutedSlot.slotId };
+        }
+        const targetSlots = unmutedSlots.length > 0 ? unmutedSlots : this.slots;
+        return {
+          kind: 'all-slots',
+          slotIds: targetSlots.map((slot) => slot.slotId),
+        };
       }
     }
 

@@ -292,7 +292,7 @@ describe('MixerController', () => {
   });
 
   it('stores hashed preference for unmapped participant and auto-dispatches SET_CSRC_GAIN once correlation resolves', async () => {
-    const { adapter, bridge, store, controller } = createHarness();
+    const { adapter, bridge, storage, store, controller } = createHarness();
     controller.start();
 
     const participants: ParticipantSnapshot[] = [
@@ -319,7 +319,7 @@ describe('MixerController', () => {
 
     // Change volume before p1 is mapped to a CSRC
     menuState.lastCallbacks?.onVolumeChange('p1', 1.6, false);
-    await flushAsync();
+    await storage.flush();
 
     // Hashed preference persisted in storage without raw name
     const persisted = store.get(STORAGE_LIMITS.STORAGE_KEY) as Record<
@@ -430,12 +430,12 @@ describe('MixerController', () => {
     });
 
     menuState.lastCallbacks?.onVolumeChange('p1', 1.8, false);
-    await flushAsync();
+    await storage.flush();
     expect(storage.size).toBe(1);
 
     // Reset single participant
     menuState.lastCallbacks?.onResetParticipant('p1');
-    await flushAsync();
+    await storage.flush();
     expect(storage.size).toBe(0);
     expect(bridge.sent).toContainEqual({
       type: 'SET_CSRC_GAIN',
@@ -446,17 +446,66 @@ describe('MixerController', () => {
 
     // Re-add preference then Reset All
     menuState.lastCallbacks?.onVolumeChange('p1', 0.5, true);
-    await flushAsync();
+    await storage.flush();
     expect(storage.size).toBe(1);
 
     menuState.lastCallbacks?.onResetAll();
-    await flushAsync();
+    await storage.flush();
     expect(storage.size).toBe(0);
     const persistedAfterResetAll = store.get(
       STORAGE_LIMITS.STORAGE_KEY,
     ) as Record<string, unknown>;
     expect(Object.keys(persistedAfterResetAll)).toHaveLength(0);
     expect(bridge.sent).toContainEqual({ type: 'RESET_ALL' });
+
+    controller.destroy();
+  });
+
+  it('does not re-dispatch SET_SLOT_GAIN when AUDIO_SLOTS_UPDATE already reflects applied gain', async () => {
+    const { adapter, bridge, controller } = createHarness();
+    controller.start();
+
+    adapter.emitParticipants([
+      {
+        participantId: 'p1',
+        storageKey: 'name:alice',
+        displayName: 'Alice',
+        isSpeaking: false,
+        isRemoteMuted: false,
+        isSelf: false,
+        lastSeenAt: 1000,
+      },
+    ]);
+
+    bridge.emitIncoming({
+      type: 'AUDIO_SLOTS_UPDATE',
+      slots: [
+        makeSlot('slot-3', null, 0),
+        makeSlot('slot-4', null, 0),
+      ],
+    });
+
+    menuState.lastCallbacks?.onVolumeChange('p1', 0.35, false);
+    await flushAsync();
+
+    const initialSlotCommands = bridge.sent.filter(
+      (m) => m.type === 'SET_SLOT_GAIN',
+    );
+    expect(initialSlotCommands).toHaveLength(2);
+
+    // Bridge echoes back updated slots -> should NOT re-send SET_SLOT_GAIN
+    bridge.emitIncoming({
+      type: 'AUDIO_SLOTS_UPDATE',
+      slots: [
+        { ...makeSlot('slot-3', null, 0), gain: 0.35, muted: false },
+        { ...makeSlot('slot-4', null, 0), gain: 0.35, muted: false },
+      ],
+    });
+
+    const afterEchoSlotCommands = bridge.sent.filter(
+      (m) => m.type === 'SET_SLOT_GAIN',
+    );
+    expect(afterEchoSlotCommands).toHaveLength(2);
 
     controller.destroy();
   });

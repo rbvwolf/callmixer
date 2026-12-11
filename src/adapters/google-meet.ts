@@ -14,12 +14,25 @@ const SPEAKING_SELECTOR =
 
 const SCAN_THROTTLE_MS = 100;
 const SPEAKING_PULSE_HOLD_MS = 650;
+const STYLE_BURST_WINDOW_MS = 450;
+const STYLE_BURST_MIN_MUTATIONS = 2;
 const FALLBACK_DISPLAY_NAME = 'Participant';
 
 // Filter Material Symbols / Google icon ligatures (e.g. "mic_off", "more_vert").
 const ICON_LIGATURE_PATTERN = /^[a-z]+(?:_[a-z0-9]+)+$/;
 const IGNORED_TEXT_ANCESTORS =
   'button, [role="button"], [role="menu"], [role="menuitem"], [role="toolbar"], [role="tooltip"], [aria-hidden="true"], script, style, svg';
+const IGNORED_PULSE_ANCESTORS =
+  'button, [role="button"], [role="menu"], [role="menuitem"], [role="tooltip"], video, img';
+
+const SELF_ARIA_PATTERN =
+  /^(mikrofonunuz|your microphone|votre micro|ihr mikrofon|su micrófono|il tuo microfono|seu microfone|ваш микрофон|arka planlar ve efektler|backgrounds and effects|apply visual effects|görsel efektler uygula|bu karoyu kaldır|remove this tile)/i;
+const SELF_SUFFIX_PATTERN = /\((siz|you|tú|vous|du|tu|você|вы)\)\s*$/i;
+
+const REMOTE_MUTED_ARIA_PATTERN =
+  /sesini açamazsınız|can't unmute|cannot unmute|mikrofonu kapalı|\bis muted\b/i;
+const REMOTE_UNMUTED_ARIA_PATTERN =
+  /mikrofonunun sesini kapat|^mute\b/i;
 
 function toElement(target: EventTarget | null): Element | null {
   if (target instanceof Element) return target;
@@ -44,11 +57,28 @@ function isSelfContainer(element: Element): boolean {
   ) {
     return true;
   }
-  return (
+  if (
     element.querySelector(
       '[data-self-name], [data-is-self="true"], [data-local-participant="true"]',
     ) !== null
-  );
+  ) {
+    return true;
+  }
+
+  const labeledNodes = element.querySelectorAll('[aria-label]');
+  for (const node of labeledNodes) {
+    const label = node.getAttribute('aria-label')?.trim();
+    if (label && SELF_ARIA_PATTERN.test(label)) {
+      return true;
+    }
+  }
+
+  const rawText = element.textContent ?? '';
+  if (SELF_SUFFIX_PATTERN.test(rawText.trim())) {
+    return true;
+  }
+
+  return SELF_SUFFIX_PATTERN.test(extractDisplayName(element));
 }
 
 function detectRemoteMuted(element: Element): boolean | null {
@@ -60,6 +90,14 @@ function detectRemoteMuted(element: Element): boolean | null {
   const childAttr = indicator?.getAttribute('data-is-muted');
   if (childAttr === 'true') return true;
   if (childAttr === 'false') return false;
+
+  const labeledNodes = element.querySelectorAll('[aria-label]');
+  for (const node of labeledNodes) {
+    const label = node.getAttribute('aria-label')?.trim();
+    if (!label) continue;
+    if (REMOTE_MUTED_ARIA_PATTERN.test(label)) return true;
+    if (REMOTE_UNMUTED_ARIA_PATTERN.test(label)) return false;
+  }
 
   return null;
 }
@@ -182,6 +220,11 @@ export class GoogleMeetAdapter implements MeetingAdapter {
   private scanTimer: ReturnType<typeof setTimeout> | null = null;
   private decayTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly speakingPulses = new Map<string, number>();
+  private readonly stylePulseTracker = new Map<
+    string,
+    { count: number; windowStart: number }
+  >();
+  private readonly selfParticipantIds = new Set<string>();
   private lastSnapshots: ParticipantSnapshot[] = [];
   private started = false;
 
@@ -247,6 +290,8 @@ export class GoogleMeetAdapter implements MeetingAdapter {
       this.decayTimer = null;
     }
     this.speakingPulses.clear();
+    this.stylePulseTracker.clear();
+    this.selfParticipantIds.clear();
     this.lastSnapshots = [];
   }
 
@@ -267,7 +312,10 @@ export class GoogleMeetAdapter implements MeetingAdapter {
     const participantId = getParticipantId(container);
     if (!participantId) return null;
 
-    if (isSelfContainer(container)) return null;
+    if (isSelfContainer(container) || this.selfParticipantIds.has(participantId)) {
+      this.selfParticipantIds.add(participantId);
+      return null;
+    }
 
     const cached = this.lastSnapshots.find(
       (item) => item.participantId === participantId,
@@ -307,19 +355,35 @@ export class GoogleMeetAdapter implements MeetingAdapter {
       if (record.type === 'attributes') {
         const attr = record.attributeName;
         if (attr === 'style' || attr === 'class') {
-          // O(1) filter: only treat animation mutations inside unmuted indicators as speech pulses.
           const targetEl = toElement(record.target);
           if (!targetEl) continue;
-          const unmutedIndicator = targetEl.closest('[data-is-muted="false"]');
-          if (!unmutedIndicator) continue;
-          const container = unmutedIndicator.closest(
+          if (targetEl.closest(IGNORED_PULSE_ANCESTORS)) continue;
+          const container = targetEl.closest(
             PARTICIPANT_CONTAINER_SELECTOR,
           );
           if (!container) continue;
           const participantId = getParticipantId(container);
-          if (participantId) {
-            this.speakingPulses.set(participantId, timestamp);
-            shouldScan = true;
+          if (!participantId) continue;
+          if (
+            isSelfContainer(container) ||
+            this.selfParticipantIds.has(participantId) ||
+            detectRemoteMuted(container) === true
+          ) {
+            continue;
+          }
+
+          const tracker = this.stylePulseTracker.get(participantId);
+          if (!tracker || timestamp - tracker.windowStart > STYLE_BURST_WINDOW_MS) {
+            this.stylePulseTracker.set(participantId, {
+              count: 1,
+              windowStart: timestamp,
+            });
+          } else {
+            tracker.count += 1;
+            if (tracker.count >= STYLE_BURST_MIN_MUTATIONS) {
+              this.speakingPulses.set(participantId, timestamp);
+              shouldScan = true;
+            }
           }
           continue;
         }
@@ -380,7 +444,11 @@ export class GoogleMeetAdapter implements MeetingAdapter {
       const participantId = getParticipantId(node);
       if (!participantId) continue;
 
-      const isSelf = isSelfContainer(node);
+      const isSelf =
+        isSelfContainer(node) || this.selfParticipantIds.has(participantId);
+      if (isSelf) {
+        this.selfParticipantIds.add(participantId);
+      }
       const isRemoteMuted = detectRemoteMuted(node);
       const displayName = extractDisplayName(node);
       const pulseAt = this.speakingPulses.get(participantId);
@@ -431,6 +499,12 @@ export class GoogleMeetAdapter implements MeetingAdapter {
         isSelf: mergedSelf,
         lastSeenAt: now,
       });
+    }
+
+    for (const snapshot of merged.values()) {
+      if (snapshot.isSelf) {
+        this.selfParticipantIds.add(snapshot.participantId);
+      }
     }
 
     const nextSnapshots = Array.from(merged.values()).sort((a, b) =>

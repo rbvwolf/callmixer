@@ -8,8 +8,42 @@ import type {
 
 const INSTALL_GUARD_KEY = '__CALLMIXER_MAIN_HOOK_V1__';
 
+type TrackProcessorCtor = new (init: { track: MediaStreamTrack }) => unknown;
+
+interface ExtendedWindow extends Window {
+  HTMLMediaElement?: typeof HTMLMediaElement;
+  HTMLIFrameElement?: typeof HTMLIFrameElement;
+  MediaStream?: typeof MediaStream;
+  MediaStreamTrack?: typeof MediaStreamTrack;
+  AudioNode?: typeof AudioNode;
+  AudioContext?: typeof AudioContext;
+  MediaStreamAudioSourceNode?: typeof MediaStreamAudioSourceNode;
+  MediaStreamTrackProcessor?: TrackProcessorCtor;
+  RTCPeerConnection?: typeof RTCPeerConnection;
+  webkitRTCPeerConnection?: typeof RTCPeerConnection;
+}
+
+interface TrackedHostMediaElement {
+  getSrcObject: () => MediaProvider | null;
+  getMuted: () => boolean;
+  setMuted: (value: boolean) => void;
+}
+
+interface TrackedHostAudioSource {
+  node: MediaStreamAudioSourceNode;
+  stream: MediaStream;
+}
+
 function detectAudioMode(hostname: string): PlatformAudioMode {
   return hostname === 'meet.google.com' ? 'multi-slot-csrc' : 'single-mixed-csrc';
+}
+
+function isMediaStreamLike(value: unknown): value is MediaStream {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as MediaStream).getAudioTracks === 'function'
+  );
 }
 
 export default defineContentScript({
@@ -27,38 +61,60 @@ export default defineContentScript({
     if (globalWin[INSTALL_GUARD_KEY]) return;
     globalWin[INSTALL_GUARD_KEY] = true;
 
+    const patchedWindows = new WeakSet<Window>();
     const internalKeepAliveElements = new WeakSet<HTMLMediaElement>();
-    const trackedHostElements = new Set<HTMLMediaElement>();
+    const internalAudioContexts = new WeakSet<AudioContext>();
+    const silentStreamsByContext = new WeakMap<AudioContext, MediaStream>();
+    const aliasedManagedTrackIds = new Set<string>();
+    const trackedHostElements = new Map<HTMLMediaElement, TrackedHostMediaElement>();
     const virtualMutedState = new WeakMap<HTMLMediaElement, boolean>();
-    const nativeMutedDescriptor = Object.getOwnPropertyDescriptor(
-      HTMLMediaElement.prototype,
-      'muted',
-    );
-    const nativeSrcObjectDescriptor = Object.getOwnPropertyDescriptor(
-      HTMLMediaElement.prototype,
-      'srcObject',
-    );
+    const trackedHostAudioSources = new Set<TrackedHostAudioSource>();
+    const suppressedHostAudioNodes = new WeakSet<AudioNode>();
 
-    const getNativeMuted = (el: HTMLMediaElement): boolean => {
-      return Boolean(nativeMutedDescriptor?.get?.call(el));
-    };
-    const setNativeMuted = (el: HTMLMediaElement, value: boolean): void => {
-      nativeMutedDescriptor?.set?.call(el, value);
-    };
+    let silentTrackContext: AudioContext | null = null;
+    let silentAudioTrack: MediaStreamTrack | null = null;
+    let pcCounter = 0;
 
     let engine: AudioEngine;
     const bridge = createMainBridge(window);
 
+    const isManagedTrackId = (trackId: string): boolean => {
+      return engine.hasTrack(trackId) || aliasedManagedTrackIds.has(trackId);
+    };
+
     const streamHasManagedAudio = (srcObject: MediaProvider | null): boolean => {
-      if (!(srcObject instanceof MediaStream)) return false;
-      return srcObject.getAudioTracks().some((t) => engine.hasTrack(t.id));
+      if (!isMediaStreamLike(srcObject)) return false;
+      return srcObject.getAudioTracks().some((t) => isManagedTrackId(t.id));
+    };
+
+    const getSilentStreamForContext = (ctx: AudioContext): MediaStream => {
+      const cached = silentStreamsByContext.get(ctx);
+      if (cached) return cached;
+      const dest = ctx.createMediaStreamDestination();
+      silentStreamsByContext.set(ctx, dest.stream);
+      return dest.stream;
+    };
+
+    const getSilentAudioTrack = (): MediaStreamTrack | null => {
+      if (silentAudioTrack && silentAudioTrack.readyState !== 'ended') {
+        return silentAudioTrack;
+      }
+      const AudioCtx = window.AudioContext;
+      if (typeof AudioCtx !== 'function') return null;
+      if (!silentTrackContext || silentTrackContext.state === 'closed') {
+        silentTrackContext = new AudioCtx();
+        internalAudioContexts.add(silentTrackContext);
+      }
+      const dest = silentTrackContext.createMediaStreamDestination();
+      silentAudioTrack = dest.stream.getAudioTracks()[0] ?? null;
+      return silentAudioTrack;
     };
 
     const syncHostMediaSuppression = (status: AudioEngineStatus): void => {
       const shouldSuppress = status === 'running';
-      for (const el of Array.from(trackedHostElements)) {
-        const currentSrc = nativeSrcObjectDescriptor?.get?.call(el) as MediaProvider | null;
-        if (!(currentSrc instanceof MediaStream)) {
+      for (const [el, access] of Array.from(trackedHostElements.entries())) {
+        const currentSrc = access.getSrcObject();
+        if (!isMediaStreamLike(currentSrc)) {
           trackedHostElements.delete(el);
           virtualMutedState.delete(el);
           continue;
@@ -66,12 +122,369 @@ export default defineContentScript({
         if (!streamHasManagedAudio(currentSrc)) continue;
         if (shouldSuppress) {
           if (!virtualMutedState.has(el)) {
-            virtualMutedState.set(el, getNativeMuted(el));
+            virtualMutedState.set(el, access.getMuted());
           }
-          setNativeMuted(el, true);
+          access.setMuted(true);
         } else if (virtualMutedState.has(el)) {
-          setNativeMuted(el, Boolean(virtualMutedState.get(el)));
+          access.setMuted(Boolean(virtualMutedState.get(el)));
         }
+      }
+
+      if (shouldSuppress) {
+        for (const entry of Array.from(trackedHostAudioSources)) {
+          if (!streamHasManagedAudio(entry.stream)) continue;
+          suppressedHostAudioNodes.add(entry.node);
+          try {
+            entry.node.disconnect();
+          } catch {
+            // Ignore disconnect errors on already-disconnected nodes.
+          }
+          trackedHostAudioSources.delete(entry);
+        }
+      }
+    };
+
+    const syncPeerReceivers = (pc: RTCPeerConnection, pcId: string): void => {
+      if (typeof pc.getReceivers !== 'function') return;
+      const transceivers =
+        typeof pc.getTransceivers === 'function' ? pc.getTransceivers() : [];
+      for (const receiver of pc.getReceivers()) {
+        const track = receiver.track;
+        if (!track || track.kind !== 'audio' || track.readyState === 'ended') {
+          continue;
+        }
+        if (engine.hasTrack(track.id)) continue;
+        const matchingTransceiver = transceivers.find((t) => t.receiver === receiver);
+        engine.registerTrack({
+          track,
+          streamId: `receiver-${track.id}`,
+          mid: matchingTransceiver?.mid ?? null,
+          pcId,
+          receiver,
+        });
+      }
+    };
+
+    const tryHookFrameWindow = (frameWin: Window | null): void => {
+      if (!frameWin || patchedWindows.has(frameWin)) return;
+      try {
+        // Throws SecurityError on cross-origin iframes.
+        void (frameWin as ExtendedWindow).HTMLMediaElement;
+        installHooksOnWindow(frameWin);
+      } catch {
+        // Ignore cross-origin iframes.
+      }
+    };
+
+    const installHooksOnWindow = (targetWin: Window): void => {
+      if (patchedWindows.has(targetWin)) return;
+      patchedWindows.add(targetWin);
+
+      const extWin = targetWin as ExtendedWindow;
+      const MediaProto = extWin.HTMLMediaElement?.prototype;
+      const nativeMutedDescriptor = MediaProto
+        ? Object.getOwnPropertyDescriptor(MediaProto, 'muted')
+        : undefined;
+      const nativeSrcObjectDescriptor = MediaProto
+        ? Object.getOwnPropertyDescriptor(MediaProto, 'srcObject')
+        : undefined;
+
+      const makeAccess = (el: HTMLMediaElement): TrackedHostMediaElement => ({
+        getSrcObject: () =>
+          (nativeSrcObjectDescriptor?.get?.call(el) as MediaProvider | null) ?? null,
+        getMuted: () => Boolean(nativeMutedDescriptor?.get?.call(el)),
+        setMuted: (value: boolean) => {
+          nativeMutedDescriptor?.set?.call(el, value);
+        },
+      });
+
+      if (MediaProto && nativeSrcObjectDescriptor?.set && nativeSrcObjectDescriptor.get) {
+        Object.defineProperty(MediaProto, 'srcObject', {
+          configurable: true,
+          enumerable: nativeSrcObjectDescriptor.enumerable ?? true,
+          get() {
+            return nativeSrcObjectDescriptor.get?.call(this) as MediaProvider | null;
+          },
+          set(value: MediaProvider | null) {
+            nativeSrcObjectDescriptor.set?.call(this, value);
+            const el = this as HTMLMediaElement;
+            if (internalKeepAliveElements.has(el)) return;
+
+            if (isMediaStreamLike(value)) {
+              const access = makeAccess(el);
+              trackedHostElements.set(el, access);
+              if (engine.getStatus() === 'running' && streamHasManagedAudio(value)) {
+                if (!virtualMutedState.has(el)) {
+                  virtualMutedState.set(el, access.getMuted());
+                }
+                access.setMuted(true);
+              }
+            } else {
+              trackedHostElements.delete(el);
+              virtualMutedState.delete(el);
+            }
+          },
+        });
+      }
+
+      if (MediaProto && nativeMutedDescriptor?.set && nativeMutedDescriptor.get) {
+        Object.defineProperty(MediaProto, 'muted', {
+          configurable: true,
+          enumerable: nativeMutedDescriptor.enumerable ?? true,
+          get() {
+            const el = this as HTMLMediaElement;
+            if (
+              !internalKeepAliveElements.has(el) &&
+              trackedHostElements.has(el) &&
+              virtualMutedState.has(el)
+            ) {
+              return Boolean(virtualMutedState.get(el));
+            }
+            return Boolean(nativeMutedDescriptor.get?.call(el));
+          },
+          set(value: boolean) {
+            const el = this as HTMLMediaElement;
+            const nextMuted = Boolean(value);
+            const access = trackedHostElements.get(el);
+            if (!internalKeepAliveElements.has(el) && access) {
+              virtualMutedState.set(el, nextMuted);
+              if (
+                engine.getStatus() === 'running' &&
+                streamHasManagedAudio(access.getSrcObject())
+              ) {
+                // Keep native audio element muted to avoid double audio while preserving virtual state.
+                access.setMuted(true);
+                return;
+              }
+            }
+            nativeMutedDescriptor.set?.call(el, nextMuted);
+          },
+        });
+      }
+
+      const nativePlay = MediaProto?.play;
+      if (MediaProto && typeof nativePlay === 'function') {
+        MediaProto.play = function play(this: HTMLMediaElement): Promise<void> {
+          if (!internalKeepAliveElements.has(this)) {
+            const currentSrc =
+              (nativeSrcObjectDescriptor?.get?.call(this) as MediaProvider | null) ?? null;
+            if (isMediaStreamLike(currentSrc)) {
+              const access = trackedHostElements.get(this) ?? makeAccess(this);
+              trackedHostElements.set(this, access);
+              if (
+                engine.getStatus() === 'running' &&
+                streamHasManagedAudio(currentSrc)
+              ) {
+                if (!virtualMutedState.has(this)) {
+                  virtualMutedState.set(this, access.getMuted());
+                }
+                access.setMuted(true);
+              }
+            }
+          }
+          return nativePlay.call(this);
+        };
+      }
+
+      const TrackProto = extWin.MediaStreamTrack?.prototype;
+      const nativeCloneTrack = TrackProto?.clone;
+      if (TrackProto && typeof nativeCloneTrack === 'function') {
+        TrackProto.clone = function clone(this: MediaStreamTrack): MediaStreamTrack {
+          const cloned = nativeCloneTrack.call(this);
+          if (isManagedTrackId(this.id)) {
+            aliasedManagedTrackIds.add(cloned.id);
+          }
+          return cloned;
+        };
+      }
+
+      const StreamProto = extWin.MediaStream?.prototype;
+      const nativeAddTrack = StreamProto?.addTrack;
+      if (StreamProto && typeof nativeAddTrack === 'function') {
+        StreamProto.addTrack = function addTrack(
+          this: MediaStream,
+          track: MediaStreamTrack,
+        ): void {
+          nativeAddTrack.call(this, track);
+          if (track.kind === 'audio' && isManagedTrackId(track.id)) {
+            syncHostMediaSuppression(engine.getStatus());
+          }
+        };
+      }
+
+      const TargetAudioNode = extWin.AudioNode;
+      const AudioNodeProto = TargetAudioNode?.prototype;
+      const nativeConnect = AudioNodeProto?.connect;
+      if (TargetAudioNode && AudioNodeProto && typeof nativeConnect === 'function') {
+        AudioNodeProto.connect = function connect(
+          this: AudioNode,
+          ...args: unknown[]
+        ): AudioNode | void {
+          if (suppressedHostAudioNodes.has(this)) {
+            const first = args[0];
+            return first instanceof TargetAudioNode ? first : undefined;
+          }
+          return (nativeConnect as (...a: unknown[]) => AudioNode | void).apply(this, args);
+        } as unknown as typeof AudioNodeProto.connect;
+      }
+
+      const AudioCtxProto = extWin.AudioContext?.prototype;
+      if (AudioCtxProto && typeof AudioCtxProto.createMediaStreamSource === 'function') {
+        const nativeCreateMediaStreamSource = AudioCtxProto.createMediaStreamSource;
+        AudioCtxProto.createMediaStreamSource = function createMediaStreamSource(
+          this: AudioContext,
+          mediaStream: MediaStream,
+        ): MediaStreamAudioSourceNode {
+          if (!internalAudioContexts.has(this)) {
+            if (streamHasManagedAudio(mediaStream)) {
+              return nativeCreateMediaStreamSource.call(
+                this,
+                getSilentStreamForContext(this),
+              );
+            }
+            const node = nativeCreateMediaStreamSource.call(this, mediaStream);
+            if (isMediaStreamLike(mediaStream)) {
+              trackedHostAudioSources.add({ node, stream: mediaStream });
+            }
+            return node;
+          }
+          return nativeCreateMediaStreamSource.call(this, mediaStream);
+        };
+      }
+
+      const NativeMediaStreamAudioSourceNode = extWin.MediaStreamAudioSourceNode;
+      if (typeof NativeMediaStreamAudioSourceNode === 'function') {
+        extWin.MediaStreamAudioSourceNode = new Proxy(
+          NativeMediaStreamAudioSourceNode,
+          {
+            construct(target, args) {
+              const context = args[0] as AudioContext | undefined;
+              const options = args[1] as MediaStreamAudioSourceOptions | undefined;
+              if (
+                context &&
+                !internalAudioContexts.has(context) &&
+                options &&
+                isMediaStreamLike(options.mediaStream)
+              ) {
+                if (streamHasManagedAudio(options.mediaStream)) {
+                  const silentOptions: MediaStreamAudioSourceOptions = {
+                    ...options,
+                    mediaStream: getSilentStreamForContext(context),
+                  };
+                  return Reflect.construct(target, [context, silentOptions], target);
+                }
+                const node = Reflect.construct(
+                  target,
+                  args,
+                  target,
+                ) as MediaStreamAudioSourceNode;
+                trackedHostAudioSources.add({ node, stream: options.mediaStream });
+                return node;
+              }
+              return Reflect.construct(target, args, target);
+            },
+          },
+        );
+      }
+
+      const NativeTrackProcessor = extWin.MediaStreamTrackProcessor;
+      if (typeof NativeTrackProcessor === 'function') {
+        extWin.MediaStreamTrackProcessor = new Proxy(NativeTrackProcessor, {
+          construct(target, args) {
+            const options = args[0] as { track?: MediaStreamTrack } | undefined;
+            if (
+              options?.track &&
+              options.track.kind === 'audio' &&
+              isManagedTrackId(options.track.id)
+            ) {
+              const silentTrack = getSilentAudioTrack();
+              if (silentTrack) {
+                return Reflect.construct(
+                  target,
+                  [{ ...options, track: silentTrack }],
+                  target,
+                );
+              }
+            }
+            return Reflect.construct(target, args, target);
+          },
+        });
+      }
+
+      const NativeRTCPeerConnection = extWin.RTCPeerConnection;
+      if (typeof NativeRTCPeerConnection === 'function') {
+        class CallMixerRTCPeerConnection extends NativeRTCPeerConnection {
+          constructor(configuration?: RTCConfiguration) {
+            super(configuration);
+            pcCounter += 1;
+            const pcId = `pc_${pcCounter}`;
+
+            this.addEventListener('track', (event: RTCTrackEvent) => {
+              if (event.track.kind !== 'audio') return;
+              const primaryStream = event.streams[0];
+              const streamId = primaryStream ? primaryStream.id : `orphan-${event.track.id}`;
+              const mid = event.transceiver?.mid ?? null;
+
+              engine.registerTrack({
+                track: event.track,
+                streamId,
+                mid,
+                pcId,
+                receiver: event.receiver,
+              });
+            });
+
+            this.addEventListener('signalingstatechange', () => {
+              syncPeerReceivers(this, pcId);
+            });
+          }
+        }
+
+        extWin.RTCPeerConnection = CallMixerRTCPeerConnection;
+        if (extWin.webkitRTCPeerConnection === NativeRTCPeerConnection) {
+          extWin.webkitRTCPeerConnection = CallMixerRTCPeerConnection;
+        }
+      }
+
+      const IFrameProto = extWin.HTMLIFrameElement?.prototype;
+      const contentWinDesc = IFrameProto
+        ? Object.getOwnPropertyDescriptor(IFrameProto, 'contentWindow')
+        : undefined;
+      if (IFrameProto && contentWinDesc?.get) {
+        Object.defineProperty(IFrameProto, 'contentWindow', {
+          configurable: true,
+          enumerable: contentWinDesc.enumerable ?? true,
+          get() {
+            const frameWin = (contentWinDesc.get?.call(this) as Window | null) ?? null;
+            tryHookFrameWindow(frameWin);
+            return frameWin;
+          },
+        });
+      }
+
+      const contentDocDesc = IFrameProto
+        ? Object.getOwnPropertyDescriptor(IFrameProto, 'contentDocument')
+        : undefined;
+      if (IFrameProto && contentDocDesc?.get) {
+        Object.defineProperty(IFrameProto, 'contentDocument', {
+          configurable: true,
+          enumerable: contentDocDesc.enumerable ?? true,
+          get() {
+            const frameDoc =
+              (contentDocDesc.get?.call(this) as Document | null) ?? null;
+            tryHookFrameWindow(frameDoc?.defaultView ?? null);
+            return frameDoc;
+          },
+        });
+      }
+
+      try {
+        const frames = targetWin.document?.querySelectorAll('iframe') ?? [];
+        for (const frame of Array.from(frames)) {
+          tryHookFrameWindow(frame.contentWindow);
+        }
+      } catch {
+        // Ignore inaccessible frame lists.
       }
     };
 
@@ -80,6 +493,9 @@ export default defineContentScript({
       callbacks: {
         onKeepAliveElement(element) {
           internalKeepAliveElements.add(element);
+        },
+        onAudioContextCreated(ctx) {
+          internalAudioContexts.add(ctx);
         },
         onStatusChange(snapshot) {
           syncHostMediaSuppression(snapshot.status);
@@ -92,99 +508,11 @@ export default defineContentScript({
       },
     });
 
-    if (nativeSrcObjectDescriptor?.set && nativeSrcObjectDescriptor.get) {
-      Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
-        configurable: true,
-        enumerable: nativeSrcObjectDescriptor.enumerable ?? true,
-        get() {
-          return nativeSrcObjectDescriptor.get?.call(this) as MediaProvider | null;
-        },
-        set(value: MediaProvider | null) {
-          nativeSrcObjectDescriptor.set?.call(this, value);
-          const el = this as HTMLMediaElement;
-          if (internalKeepAliveElements.has(el)) return;
-
-          if (value instanceof MediaStream) {
-            trackedHostElements.add(el);
-            if (engine.getStatus() === 'running' && streamHasManagedAudio(value)) {
-              if (!virtualMutedState.has(el)) {
-                virtualMutedState.set(el, getNativeMuted(el));
-              }
-              setNativeMuted(el, true);
-            }
-          } else {
-            trackedHostElements.delete(el);
-            virtualMutedState.delete(el);
-          }
-        },
-      });
-    }
-
-    if (nativeMutedDescriptor?.set && nativeMutedDescriptor.get) {
-      Object.defineProperty(HTMLMediaElement.prototype, 'muted', {
-        configurable: true,
-        enumerable: nativeMutedDescriptor.enumerable ?? true,
-        get() {
-          const el = this as HTMLMediaElement;
-          if (
-            !internalKeepAliveElements.has(el) &&
-            trackedHostElements.has(el) &&
-            virtualMutedState.has(el)
-          ) {
-            return Boolean(virtualMutedState.get(el));
-          }
-          return getNativeMuted(el);
-        },
-        set(value: boolean) {
-          const el = this as HTMLMediaElement;
-          const nextMuted = Boolean(value);
-          const currentSrc = nativeSrcObjectDescriptor?.get?.call(el) as MediaProvider | null;
-          if (!internalKeepAliveElements.has(el) && trackedHostElements.has(el)) {
-            virtualMutedState.set(el, nextMuted);
-            if (engine.getStatus() === 'running' && streamHasManagedAudio(currentSrc)) {
-              // Keep native audio element muted to avoid double audio while preserving virtual state.
-              setNativeMuted(el, true);
-              return;
-            }
-          }
-          setNativeMuted(el, nextMuted);
-        },
-      });
-    }
-
-    const NativeRTCPeerConnection = window.RTCPeerConnection;
-    if (typeof NativeRTCPeerConnection === 'function') {
-      let pcCounter = 0;
-
-      class CallMixerRTCPeerConnection extends NativeRTCPeerConnection {
-        constructor(configuration?: RTCConfiguration) {
-          super(configuration);
-          pcCounter += 1;
-          const pcId = `pc_${pcCounter}`;
-
-          this.addEventListener('track', (event: RTCTrackEvent) => {
-            if (event.track.kind !== 'audio') return;
-            const primaryStream = event.streams[0];
-            const streamId = primaryStream ? primaryStream.id : `orphan-${event.track.id}`;
-            const mid = event.transceiver?.mid ?? null;
-
-            engine.registerTrack({
-              track: event.track,
-              streamId,
-              mid,
-              pcId,
-              receiver: event.receiver,
-            });
-          });
-        }
-      }
-
-      window.RTCPeerConnection = CallMixerRTCPeerConnection;
-    }
+    installHooksOnWindow(window);
 
     const resumeOnGesture = (): void => {
       const status = engine.getStatus();
-      if (status === 'suspended' || status === 'interrupted') {
+      if (status !== 'idle' && status !== 'closed') {
         void engine.resume();
       }
     };
@@ -221,6 +549,13 @@ export default defineContentScript({
       window.removeEventListener('pointerdown', resumeOnGesture, { capture: true });
       window.removeEventListener('keydown', resumeOnGesture, { capture: true });
       trackedHostElements.clear();
+      trackedHostAudioSources.clear();
+      aliasedManagedTrackIds.clear();
+      if (silentTrackContext && silentTrackContext.state !== 'closed') {
+        void silentTrackContext.close().catch(() => {});
+      }
+      silentTrackContext = null;
+      silentAudioTrack = null;
       bridge.destroy();
       void engine.destroy();
     });
