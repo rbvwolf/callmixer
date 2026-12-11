@@ -17,7 +17,9 @@ interface ExtendedWindow extends Window {
   MediaStreamTrack?: typeof MediaStreamTrack;
   AudioNode?: typeof AudioNode;
   AudioContext?: typeof AudioContext;
+  AudioWorklet?: typeof AudioWorklet;
   MediaStreamAudioSourceNode?: typeof MediaStreamAudioSourceNode;
+  MediaElementAudioSourceNode?: typeof MediaElementAudioSourceNode;
   MediaStreamTrackProcessor?: TrackProcessorCtor;
   RTCPeerConnection?: typeof RTCPeerConnection;
   webkitRTCPeerConnection?: typeof RTCPeerConnection;
@@ -27,6 +29,8 @@ interface TrackedHostMediaElement {
   getSrcObject: () => MediaProvider | null;
   getMuted: () => boolean;
   setMuted: (value: boolean) => void;
+  getVolume: () => number;
+  setVolume: (value: number) => void;
 }
 
 interface TrackedHostAudioSource {
@@ -68,8 +72,21 @@ export default defineContentScript({
     const aliasedManagedTrackIds = new Set<string>();
     const trackedHostElements = new Map<HTMLMediaElement, TrackedHostMediaElement>();
     const virtualMutedState = new WeakMap<HTMLMediaElement, boolean>();
+    const virtualVolumeState = new WeakMap<HTMLMediaElement, number>();
     const trackedHostAudioSources = new Set<TrackedHostAudioSource>();
     const suppressedHostAudioNodes = new WeakSet<AudioNode>();
+    const hookStats = {
+      srcObjectHits: 0,
+      srcObjectManagedHits: 0,
+      streamCloneHits: 0,
+      createMediaStreamSourceHits: 0,
+      createMediaElementSourceHits: 0,
+      mediaStreamAudioSourceNodeHits: 0,
+      trackProcessorHits: 0,
+      workletAddModuleHits: 0,
+      sinkIdChanges: 0,
+      pcCreated: 0,
+    };
 
     let silentTrackContext: AudioContext | null = null;
     let silentAudioTrack: MediaStreamTrack | null = null;
@@ -117,6 +134,7 @@ export default defineContentScript({
         if (!isMediaStreamLike(currentSrc)) {
           trackedHostElements.delete(el);
           virtualMutedState.delete(el);
+          virtualVolumeState.delete(el);
           continue;
         }
         if (!streamHasManagedAudio(currentSrc)) continue;
@@ -124,9 +142,18 @@ export default defineContentScript({
           if (!virtualMutedState.has(el)) {
             virtualMutedState.set(el, access.getMuted());
           }
+          if (!virtualVolumeState.has(el)) {
+            virtualVolumeState.set(el, access.getVolume());
+          }
           access.setMuted(true);
-        } else if (virtualMutedState.has(el)) {
-          access.setMuted(Boolean(virtualMutedState.get(el)));
+          access.setVolume(0);
+        } else {
+          if (virtualMutedState.has(el)) {
+            access.setMuted(Boolean(virtualMutedState.get(el)));
+          }
+          if (virtualVolumeState.has(el)) {
+            access.setVolume(Number(virtualVolumeState.get(el)));
+          }
         }
       }
 
@@ -185,6 +212,9 @@ export default defineContentScript({
       const nativeMutedDescriptor = MediaProto
         ? Object.getOwnPropertyDescriptor(MediaProto, 'muted')
         : undefined;
+      const nativeVolumeDescriptor = MediaProto
+        ? Object.getOwnPropertyDescriptor(MediaProto, 'volume')
+        : undefined;
       const nativeSrcObjectDescriptor = MediaProto
         ? Object.getOwnPropertyDescriptor(MediaProto, 'srcObject')
         : undefined;
@@ -195,6 +225,10 @@ export default defineContentScript({
         getMuted: () => Boolean(nativeMutedDescriptor?.get?.call(el)),
         setMuted: (value: boolean) => {
           nativeMutedDescriptor?.set?.call(el, value);
+        },
+        getVolume: () => Number(nativeVolumeDescriptor?.get?.call(el) ?? 1),
+        setVolume: (value: number) => {
+          nativeVolumeDescriptor?.set?.call(el, value);
         },
       });
 
@@ -211,17 +245,24 @@ export default defineContentScript({
             if (internalKeepAliveElements.has(el)) return;
 
             if (isMediaStreamLike(value)) {
+              hookStats.srcObjectHits += 1;
               const access = makeAccess(el);
               trackedHostElements.set(el, access);
               if (engine.getStatus() === 'running' && streamHasManagedAudio(value)) {
+                hookStats.srcObjectManagedHits += 1;
                 if (!virtualMutedState.has(el)) {
                   virtualMutedState.set(el, access.getMuted());
                 }
+                if (!virtualVolumeState.has(el)) {
+                  virtualVolumeState.set(el, access.getVolume());
+                }
                 access.setMuted(true);
+                access.setVolume(0);
               }
             } else {
               trackedHostElements.delete(el);
               virtualMutedState.delete(el);
+              virtualVolumeState.delete(el);
             }
           },
         });
@@ -254,12 +295,67 @@ export default defineContentScript({
               ) {
                 // Keep native audio element muted to avoid double audio while preserving virtual state.
                 access.setMuted(true);
+                access.setVolume(0);
                 return;
               }
             }
             nativeMutedDescriptor.set?.call(el, nextMuted);
           },
         });
+      }
+
+      if (MediaProto && nativeVolumeDescriptor?.set && nativeVolumeDescriptor.get) {
+        Object.defineProperty(MediaProto, 'volume', {
+          configurable: true,
+          enumerable: nativeVolumeDescriptor.enumerable ?? true,
+          get() {
+            const el = this as HTMLMediaElement;
+            if (
+              !internalKeepAliveElements.has(el) &&
+              trackedHostElements.has(el) &&
+              virtualVolumeState.has(el)
+            ) {
+              return Number(virtualVolumeState.get(el));
+            }
+            return Number(nativeVolumeDescriptor.get?.call(el) ?? 1);
+          },
+          set(value: number) {
+            const el = this as HTMLMediaElement;
+            const nextVolume = Number(value);
+            const access = trackedHostElements.get(el);
+            if (!internalKeepAliveElements.has(el) && access) {
+              if (Number.isFinite(nextVolume) && nextVolume >= 0 && nextVolume <= 1) {
+                virtualVolumeState.set(el, nextVolume);
+              }
+              if (
+                engine.getStatus() === 'running' &&
+                streamHasManagedAudio(access.getSrcObject())
+              ) {
+                access.setMuted(true);
+                access.setVolume(0);
+                return;
+              }
+            }
+            nativeVolumeDescriptor.set?.call(el, value);
+          },
+        });
+      }
+
+      const mediaProtoWithSink = MediaProto as
+        | (HTMLMediaElement & { setSinkId?: (sinkId: string) => Promise<void> })
+        | undefined;
+      const nativeSetSinkId = mediaProtoWithSink?.setSinkId;
+      if (mediaProtoWithSink && typeof nativeSetSinkId === 'function') {
+        mediaProtoWithSink.setSinkId = function setSinkId(
+          this: HTMLMediaElement,
+          sinkId: string,
+        ): Promise<void> {
+          if (!internalKeepAliveElements.has(this) && typeof sinkId === 'string') {
+            hookStats.sinkIdChanges += 1;
+            engine.setSinkId(sinkId);
+          }
+          return nativeSetSinkId.call(this, sinkId);
+        };
       }
 
       const nativePlay = MediaProto?.play;
@@ -278,7 +374,11 @@ export default defineContentScript({
                 if (!virtualMutedState.has(this)) {
                   virtualMutedState.set(this, access.getMuted());
                 }
+                if (!virtualVolumeState.has(this)) {
+                  virtualVolumeState.set(this, access.getVolume());
+                }
                 access.setMuted(true);
+                access.setVolume(0);
               }
             }
           }
@@ -312,6 +412,21 @@ export default defineContentScript({
         };
       }
 
+      const nativeCloneStream = StreamProto?.clone;
+      if (StreamProto && typeof nativeCloneStream === 'function') {
+        StreamProto.clone = function clone(this: MediaStream): MediaStream {
+          const cloned = nativeCloneStream.call(this);
+          if (streamHasManagedAudio(this)) {
+            hookStats.streamCloneHits += 1;
+            for (const track of cloned.getAudioTracks()) {
+              aliasedManagedTrackIds.add(track.id);
+            }
+            syncHostMediaSuppression(engine.getStatus());
+          }
+          return cloned;
+        };
+      }
+
       const TargetAudioNode = extWin.AudioNode;
       const AudioNodeProto = TargetAudioNode?.prototype;
       const nativeConnect = AudioNodeProto?.connect;
@@ -336,6 +451,7 @@ export default defineContentScript({
           mediaStream: MediaStream,
         ): MediaStreamAudioSourceNode {
           if (!internalAudioContexts.has(this)) {
+            hookStats.createMediaStreamSourceHits += 1;
             if (streamHasManagedAudio(mediaStream)) {
               return nativeCreateMediaStreamSource.call(
                 this,
@@ -349,6 +465,26 @@ export default defineContentScript({
             return node;
           }
           return nativeCreateMediaStreamSource.call(this, mediaStream);
+        };
+      }
+
+      if (AudioCtxProto && typeof AudioCtxProto.createMediaElementSource === 'function') {
+        const nativeCreateMediaElementSource = AudioCtxProto.createMediaElementSource;
+        AudioCtxProto.createMediaElementSource = function createMediaElementSource(
+          this: AudioContext,
+          mediaElement: HTMLMediaElement,
+        ): MediaElementAudioSourceNode {
+          const node = nativeCreateMediaElementSource.call(this, mediaElement);
+          if (!internalAudioContexts.has(this)) {
+            hookStats.createMediaElementSourceHits += 1;
+            const src =
+              (nativeSrcObjectDescriptor?.get?.call(mediaElement) as MediaProvider | null) ??
+              null;
+            if (streamHasManagedAudio(src)) {
+              suppressedHostAudioNodes.add(node);
+            }
+          }
+          return node;
         };
       }
 
@@ -366,6 +502,7 @@ export default defineContentScript({
                 options &&
                 isMediaStreamLike(options.mediaStream)
               ) {
+                hookStats.mediaStreamAudioSourceNodeHits += 1;
                 if (streamHasManagedAudio(options.mediaStream)) {
                   const silentOptions: MediaStreamAudioSourceOptions = {
                     ...options,
@@ -392,6 +529,7 @@ export default defineContentScript({
         extWin.MediaStreamTrackProcessor = new Proxy(NativeTrackProcessor, {
           construct(target, args) {
             const options = args[0] as { track?: MediaStreamTrack } | undefined;
+            hookStats.trackProcessorHits += 1;
             if (
               options?.track &&
               options.track.kind === 'audio' &&
@@ -411,12 +549,26 @@ export default defineContentScript({
         });
       }
 
+      const WorkletProto = extWin.AudioWorklet?.prototype;
+      const nativeAddModule = WorkletProto?.addModule;
+      if (WorkletProto && typeof nativeAddModule === 'function') {
+        WorkletProto.addModule = function addModule(
+          this: AudioWorklet,
+          moduleURL: string | URL,
+          options?: WorkletOptions,
+        ): Promise<void> {
+          hookStats.workletAddModuleHits += 1;
+          return nativeAddModule.call(this, moduleURL, options);
+        };
+      }
+
       const NativeRTCPeerConnection = extWin.RTCPeerConnection;
       if (typeof NativeRTCPeerConnection === 'function') {
         class CallMixerRTCPeerConnection extends NativeRTCPeerConnection {
           constructor(configuration?: RTCConfiguration) {
             super(configuration);
             pcCounter += 1;
+            hookStats.pcCreated = pcCounter;
             const pcId = `pc_${pcCounter}`;
 
             this.addEventListener('track', (event: RTCTrackEvent) => {
@@ -510,6 +662,14 @@ export default defineContentScript({
 
     installHooksOnWindow(window);
 
+    globalWin.__callmixerDiag = () => ({
+      ...engine.getDiagnostics(),
+      trackedHostElements: trackedHostElements.size,
+      trackedHostAudioSources: trackedHostAudioSources.size,
+      aliasedTracks: aliasedManagedTrackIds.size,
+      hookStats: { ...hookStats },
+    });
+
     const resumeOnGesture = (): void => {
       const status = engine.getStatus();
       if (status !== 'idle' && status !== 'closed') {
@@ -551,6 +711,7 @@ export default defineContentScript({
       trackedHostElements.clear();
       trackedHostAudioSources.clear();
       aliasedManagedTrackIds.clear();
+      delete globalWin.__callmixerDiag;
       if (silentTrackContext && silentTrackContext.state !== 'closed') {
         void silentTrackContext.close().catch(() => {});
       }

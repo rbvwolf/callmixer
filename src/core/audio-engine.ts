@@ -62,6 +62,7 @@ export class AudioEngine {
   private readonly tracks = new Map<string, ManagedTrackNode>();
   private readonly csrcPrefs = new Map<number, CsrcPreference>();
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private preferredSinkId = '';
   private destroyed = false;
 
   constructor(options?: {
@@ -94,6 +95,38 @@ export class AudioEngine {
 
   hasTrack(trackId: string): boolean {
     return this.tracks.has(trackId);
+  }
+
+  setSinkId(sinkId: string): void {
+    if (this.destroyed || typeof sinkId !== 'string') return;
+    this.preferredSinkId = sinkId;
+    if (this.ctx) {
+      this.applySinkId(this.ctx, sinkId);
+    }
+  }
+
+  getDiagnostics(): Record<string, unknown> {
+    return {
+      status: this.getStatus(),
+      ctxState: this.ctx?.state ?? null,
+      sampleRate: this.ctx?.sampleRate ?? null,
+      sinkId: this.preferredSinkId || 'default',
+      slots: Array.from(this.tracks.values(), (node) => ({
+        mid: node.slot.mid,
+        streamId: node.slot.streamId,
+        remoteMuted: node.slot.remoteMuted,
+        trackEnabled: node.track.enabled,
+        trackMuted: node.track.muted,
+        trackReadyState: node.track.readyState,
+        keepAlivePaused: node.keepAliveAudio?.paused ?? null,
+        keepAliveMuted: node.keepAliveAudio?.muted ?? null,
+        gainSlot: node.slot.gain,
+        gainParam: Number(node.gain.gain.value.toFixed(3)),
+        muted: node.slot.muted,
+        csrc: node.slot.csrc,
+        rms: Number(this.measureAnalyserLevel(node).toFixed(4)),
+      })),
+    };
   }
 
   async resume(): Promise<AudioEngineStatus> {
@@ -318,6 +351,9 @@ export class AudioEngine {
 
     const ctx = new AudioCtx({ latencyHint: 'interactive' });
     this.callbacks.onAudioContextCreated?.(ctx);
+    if (this.preferredSinkId) {
+      this.applySinkId(ctx, this.preferredSinkId);
+    }
     ctx.addEventListener('statechange', () => {
       this.emitStatus();
     });
@@ -326,12 +362,22 @@ export class AudioEngine {
     return ctx;
   }
 
+  private applySinkId(ctx: AudioContext, sinkId: string): void {
+    const sinkable = ctx as AudioContext & {
+      setSinkId?: (id: string) => Promise<void>;
+    };
+    if (typeof sinkable.setSinkId === 'function') {
+      void sinkable.setSinkId(sinkId).catch(() => {});
+    }
+  }
+
   private createKeepAliveAudio(stream: MediaStream): HTMLAudioElement | null {
     if (typeof document === 'undefined') return null;
     // Chromium requires a muted <audio> sink for remote WebRTC streams to pump audio frames.
     const audio = document.createElement('audio');
     this.callbacks.onKeepAliveElement?.(audio);
     audio.muted = true;
+    audio.volume = 0;
     audio.autoplay = true;
     audio.srcObject = stream;
     void audio.play().catch(() => {});
