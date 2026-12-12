@@ -1,8 +1,14 @@
-import { AudioEngine } from '../core/audio-engine';
+import {
+  AudioEngine,
+  clampGain,
+  configureSoftLimiter,
+  uiGainToAudioGain,
+} from '../core/audio-engine';
 import { createMainBridge } from '../core/bridge';
 import {
   AUDIO_LIMITS,
   type AudioEngineStatus,
+  type AudioSlotState,
   type IsolatedToMainMessage,
   type PlatformAudioMode,
 } from '../core/types';
@@ -46,23 +52,25 @@ function createAnalyserBuffer(size: number) {
 }
 
 interface SplicedWorkletChain {
+  readonly slotId: string;
+  readonly streamId: string;
+  readonly csrc: number;
   readonly outputIndex: number;
   readonly gain: GainNode;
   readonly limiter: DynamicsCompressorNode;
   readonly analyser: AnalyserNode;
   readonly analyserBuffer: ReturnType<typeof createAnalyserBuffer>;
   readonly destinations: string[];
+  uiGain: number;
+  muted: boolean;
+  audioLevel: number;
 }
 
 interface TrackedNetEqNode {
+  readonly nodeId: number;
   readonly name: string;
   readonly node: AudioWorkletNode;
   readonly chains: Map<number, SplicedWorkletChain>;
-}
-
-function clampGain(gain: number): number {
-  if (!Number.isFinite(gain)) return AUDIO_LIMITS.DEFAULT_GAIN;
-  return Math.min(AUDIO_LIMITS.MAX_GAIN, Math.max(AUDIO_LIMITS.MIN_GAIN, gain));
 }
 
 function isRemoteAudioWorkletName(name: string): boolean {
@@ -116,10 +124,19 @@ export default defineContentScript({
     const workletNodeNames = new Set<string>();
     const workletNameByNode = new WeakMap<AudioNode, string>();
     const trackedNetEqNodes = new Map<AudioNode, TrackedNetEqNode>();
-    let workletVolumePref: { gain: number; muted: boolean } = {
-      gain: AUDIO_LIMITS.DEFAULT_GAIN,
-      muted: false,
-    };
+    const workletChainsBySlotId = new Map<
+      string,
+      { node: AudioWorkletNode; chain: SplicedWorkletChain }
+    >();
+    const workletChainsByCsrc = new Map<
+      number,
+      { node: AudioWorkletNode; chain: SplicedWorkletChain }
+    >();
+    const workletCsrcPrefs = new Map<number, { gain: number; muted: boolean }>();
+    const workletSlotPrefs = new Map<string, { gain: number; muted: boolean }>();
+    let netEqNodeCounter = 0;
+    let workletPollTimer: ReturnType<typeof setInterval> | null = null;
+
     const hookStats = {
       srcObjectHits: 0,
       srcObjectManagedHits: 0,
@@ -176,23 +193,155 @@ export default defineContentScript({
       return silentAudioTrack;
     };
 
-    const applyWorkletGain = (gain: number, muted: boolean): void => {
+    const getWorkletSlotsSnapshot = (): AudioSlotState[] => {
+      const slots: AudioSlotState[] = [];
+      for (const { chain } of workletChainsBySlotId.values()) {
+        slots.push({
+          slotId: chain.slotId,
+          streamId: chain.streamId,
+          mid: String(chain.outputIndex),
+          pcId: 'worklet',
+          csrc: chain.csrc,
+          audioLevel: chain.audioLevel,
+          gain: chain.uiGain,
+          muted: chain.muted,
+          remoteMuted: false,
+        });
+      }
+      return slots;
+    };
+
+    const getCombinedSlotsSnapshot = (): AudioSlotState[] => {
+      if (workletChainsBySlotId.size > 0) {
+        return getWorkletSlotsSnapshot();
+      }
+      return engine.getSlotsSnapshot();
+    };
+
+    const getEffectiveStatusSnapshot = () => {
+      const base = engine.getStatusSnapshot();
+      if (workletChainsBySlotId.size === 0) return base;
+
+      let anyRunning = false;
+      let anySuspended = false;
+      for (const entry of trackedNetEqNodes.values()) {
+        const state = entry.node.context.state;
+        if (state === 'running') anyRunning = true;
+        if (state === 'suspended') anySuspended = true;
+      }
+      const status: AudioEngineStatus = anyRunning
+        ? 'running'
+        : anySuspended
+          ? 'suspended'
+          : base.status;
+      return {
+        mode: base.mode,
+        status,
+        activeTrackCount: workletChainsBySlotId.size,
+        suspended: status === 'suspended',
+      };
+    };
+
+    const emitActiveSlots = (): void => {
+      bridge.send({ type: 'AUDIO_SLOTS_UPDATE', slots: getCombinedSlotsSnapshot() });
+    };
+
+    const resumeWorkletContexts = (): void => {
+      for (const entry of trackedNetEqNodes.values()) {
+        if (entry.node.context.state === 'suspended') {
+          void (entry.node.context as AudioContext).resume().catch(() => {});
+        }
+      }
+    };
+
+    const rampWorkletChain = (
+      node: AudioWorkletNode,
+      chain: SplicedWorkletChain,
+      gain: number,
+      muted: boolean,
+    ): boolean => {
       const clamped = clampGain(gain);
       const nextMuted = Boolean(muted);
-      workletVolumePref = { gain: clamped, muted: nextMuted };
-      const target = nextMuted ? AUDIO_LIMITS.MIN_GAIN : clamped;
+      if (
+        Math.abs(chain.uiGain - clamped) < 0.0005 &&
+        chain.muted === nextMuted
+      ) {
+        return false;
+      }
+      chain.uiGain = clamped;
+      chain.muted = nextMuted;
+      const target = nextMuted ? AUDIO_LIMITS.MIN_GAIN : uiGainToAudioGain(clamped);
+      const now = node.context.currentTime;
+      chain.gain.gain.cancelScheduledValues(now);
+      chain.gain.gain.setValueAtTime(chain.gain.gain.value, now);
+      chain.gain.gain.setTargetAtTime(
+        target,
+        now,
+        AUDIO_LIMITS.RAMP_TIME_CONSTANT_SEC,
+      );
+      return true;
+    };
 
-      for (const entry of trackedNetEqNodes.values()) {
-        const now = entry.node.context.currentTime;
-        for (const chain of entry.chains.values()) {
-          chain.gain.gain.cancelScheduledValues(now);
-          chain.gain.gain.setValueAtTime(chain.gain.gain.value, now);
-          chain.gain.gain.setTargetAtTime(
-            target,
-            now,
-            AUDIO_LIMITS.RAMP_TIME_CONSTANT_SEC,
-          );
+    const applyWorkletSlotGain = (
+      slotId: string,
+      gain: number,
+      muted: boolean,
+    ): boolean => {
+      const clamped = clampGain(gain);
+      const nextMuted = Boolean(muted);
+      if (clamped === AUDIO_LIMITS.DEFAULT_GAIN && !nextMuted) {
+        workletSlotPrefs.delete(slotId);
+      } else {
+        workletSlotPrefs.set(slotId, { gain: clamped, muted: nextMuted });
+      }
+
+      const entry = workletChainsBySlotId.get(slotId);
+      if (!entry) return false;
+      if (rampWorkletChain(entry.node, entry.chain, clamped, nextMuted)) {
+        emitActiveSlots();
+      }
+      return true;
+    };
+
+    const applyWorkletCsrcGain = (
+      csrc: number,
+      gain: number,
+      muted: boolean,
+    ): boolean => {
+      const clamped = clampGain(gain);
+      const nextMuted = Boolean(muted);
+      if (clamped === AUDIO_LIMITS.DEFAULT_GAIN && !nextMuted) {
+        workletCsrcPrefs.delete(csrc);
+      } else {
+        workletCsrcPrefs.set(csrc, { gain: clamped, muted: nextMuted });
+      }
+
+      const entry = workletChainsByCsrc.get(csrc);
+      if (!entry) return false;
+      if (rampWorkletChain(entry.node, entry.chain, clamped, nextMuted)) {
+        emitActiveSlots();
+      }
+      return true;
+    };
+
+    const resetAllWorkletChains = (): void => {
+      workletCsrcPrefs.clear();
+      workletSlotPrefs.clear();
+      let changed = false;
+      for (const entry of workletChainsBySlotId.values()) {
+        if (
+          rampWorkletChain(
+            entry.node,
+            entry.chain,
+            AUDIO_LIMITS.DEFAULT_GAIN,
+            false,
+          )
+        ) {
+          changed = true;
         }
+      }
+      if (changed) {
+        emitActiveSlots();
       }
     };
 
@@ -206,6 +355,38 @@ export default defineContentScript({
       return Math.sqrt(sumSquares / chain.analyserBuffer.length);
     };
 
+    const pollWorkletLevels = (): void => {
+      if (workletChainsBySlotId.size === 0) return;
+      let shouldEmit = false;
+      for (const { chain } of workletChainsBySlotId.values()) {
+        const rms = measureWorkletRms(chain);
+        const level = rms < 0.002 ? 0 : Math.min(1, Number(rms.toFixed(4)));
+        const wasActive = chain.audioLevel >= 0.015;
+        const isActive = level >= 0.015;
+        if (wasActive !== isActive || Math.abs(chain.audioLevel - level) > 0.01) {
+          chain.audioLevel = level;
+          shouldEmit = true;
+        } else if (isActive) {
+          chain.audioLevel = level;
+          shouldEmit = true;
+        }
+      }
+      if (shouldEmit) {
+        emitActiveSlots();
+      }
+    };
+
+    const ensureWorkletPolling = (): void => {
+      if (workletPollTimer !== null || workletChainsBySlotId.size === 0) return;
+      workletPollTimer = setInterval(pollWorkletLevels, AUDIO_LIMITS.CSRC_POLL_INTERVAL_MS);
+    };
+
+    const stopWorkletPolling = (): void => {
+      if (workletPollTimer === null) return;
+      clearInterval(workletPollTimer);
+      workletPollTimer = null;
+    };
+
     const getOrCreateWorkletChain = (
       entry: TrackedNetEqNode,
       outputIndex: number,
@@ -214,36 +395,52 @@ export default defineContentScript({
       const existing = entry.chains.get(outputIndex);
       if (existing) return existing;
 
+      const slotId = `neteq:${entry.nodeId}:${outputIndex}`;
+      const streamId = `neteq-${entry.nodeId}-out-${outputIndex}`;
+      const csrc = 900_000 + entry.nodeId * 100 + outputIndex;
+      const pref = workletCsrcPrefs.get(csrc) ??
+        workletSlotPrefs.get(slotId) ?? {
+          gain: AUDIO_LIMITS.DEFAULT_GAIN,
+          muted: false,
+        };
+
       const ctx = entry.node.context;
       const gain = ctx.createGain();
-      gain.gain.value = workletVolumePref.muted
+      gain.gain.value = pref.muted
         ? AUDIO_LIMITS.MIN_GAIN
-        : workletVolumePref.gain;
+        : uiGainToAudioGain(pref.gain);
 
       const limiter = ctx.createDynamicsCompressor();
-      limiter.threshold.value = -3;
-      limiter.knee.value = 6;
-      limiter.ratio.value = 12;
-      limiter.attack.value = 0.003;
-      limiter.release.value = 0.15;
+      configureSoftLimiter(limiter);
 
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
-      analyser.smoothingTimeConstant = 0.4;
+      analyser.smoothingTimeConstant = 0.2;
 
       nativeConnect.call(entry.node, gain, outputIndex, 0);
       nativeConnect.call(gain, limiter, 0, 0);
       nativeConnect.call(entry.node, analyser, outputIndex, 0);
 
       const chain: SplicedWorkletChain = {
+        slotId,
+        streamId,
+        csrc,
         outputIndex,
         gain,
         limiter,
         analyser,
         analyserBuffer: createAnalyserBuffer(analyser.fftSize),
         destinations: [],
+        uiGain: pref.gain,
+        muted: pref.muted,
+        audioLevel: 0,
       };
       entry.chains.set(outputIndex, chain);
+      workletChainsBySlotId.set(slotId, { node: entry.node, chain });
+      workletChainsByCsrc.set(csrc, { node: entry.node, chain });
+      ensureWorkletPolling();
+      bridge.send({ type: 'ENGINE_STATUS', status: getEffectiveStatusSnapshot() });
+      emitActiveSlots();
       return chain;
     };
 
@@ -616,12 +813,19 @@ export default defineContentScript({
                 try {
                   rawDisconnect.call(chain.limiter);
                   rawDisconnect.call(chain.gain);
+                  rawDisconnect.call(chain.analyser);
                 } catch {
                   // Ignore already-disconnected chains.
                 }
+                workletChainsBySlotId.delete(chain.slotId);
+                workletChainsByCsrc.delete(chain.csrc);
               }
               netEqEntry.chains.clear();
               rawDisconnect.call(this);
+              if (workletChainsBySlotId.size === 0) {
+                stopWorkletPolling();
+              }
+              emitActiveSlots();
               return;
             }
             for (const chain of netEqEntry.chains.values()) {
@@ -787,7 +991,9 @@ export default defineContentScript({
                 (!context || !internalAudioContexts.has(context)) &&
                 isRemoteAudioWorkletName(name)
               ) {
+                netEqNodeCounter += 1;
                 trackedNetEqNodes.set(node, {
+                  nodeId: netEqNodeCounter,
                   name,
                   node,
                   chains: new Map<number, SplicedWorkletChain>(),
@@ -916,11 +1122,11 @@ export default defineContentScript({
         },
         onStatusChange(snapshot) {
           syncHostMediaSuppression(snapshot.status);
-          bridge.send({ type: 'ENGINE_STATUS', status: snapshot });
+          bridge.send({ type: 'ENGINE_STATUS', status: getEffectiveStatusSnapshot() });
         },
-        onSlotsUpdate(slots) {
+        onSlotsUpdate() {
           syncHostMediaSuppression(engine.getStatus());
-          bridge.send({ type: 'AUDIO_SLOTS_UPDATE', slots });
+          emitActiveSlots();
         },
       },
     });
@@ -1014,14 +1220,19 @@ export default defineContentScript({
       });
 
       const netEqNodes = Array.from(trackedNetEqNodes.values()).map((entry) => ({
+        nodeId: entry.nodeId,
         name: entry.name,
         numberOfInputs: entry.node.numberOfInputs,
         numberOfOutputs: entry.node.numberOfOutputs,
         channelCount: entry.node.channelCount,
         ctxState: entry.node.context.state,
         splicedOutputs: Array.from(entry.chains.values()).map((chain) => ({
+          slotId: chain.slotId,
+          csrc: chain.csrc,
           outputIndex: chain.outputIndex,
+          uiGain: chain.uiGain,
           gainParam: Number(chain.gain.gain.value.toFixed(3)),
+          muted: chain.muted,
           rms: Number(measureWorkletRms(chain).toFixed(4)),
           destinations: [...chain.destinations],
         })),
@@ -1041,6 +1252,7 @@ export default defineContentScript({
       if (status !== 'idle' && status !== 'closed') {
         void engine.resume();
       }
+      resumeWorkletContexts();
     };
     window.addEventListener('pointerdown', resumeOnGesture, { capture: true, passive: true });
     window.addEventListener('keydown', resumeOnGesture, { capture: true, passive: true });
@@ -1051,23 +1263,30 @@ export default defineContentScript({
           bridge.send({ type: 'BRIDGE_READY', timestamp: Date.now() });
           break;
         case 'REQUEST_STATUS':
-          bridge.send({ type: 'ENGINE_STATUS', status: engine.getStatusSnapshot() });
-          bridge.send({ type: 'AUDIO_SLOTS_UPDATE', slots: engine.getSlotsSnapshot() });
+          bridge.send({ type: 'ENGINE_STATUS', status: getEffectiveStatusSnapshot() });
+          bridge.send({ type: 'AUDIO_SLOTS_UPDATE', slots: getCombinedSlotsSnapshot() });
           break;
         case 'RESUME_AUDIO':
           void engine.resume();
+          resumeWorkletContexts();
           break;
         case 'SET_SLOT_GAIN':
-          engine.setSlotGain(message.slotId, message.gain, message.muted);
-          applyWorkletGain(message.gain, message.muted);
+          if (message.slotId.startsWith('neteq:')) {
+            applyWorkletSlotGain(message.slotId, message.gain, message.muted);
+          } else {
+            engine.setSlotGain(message.slotId, message.gain, message.muted);
+          }
           break;
         case 'SET_CSRC_GAIN':
-          engine.setCsrcGain(message.csrc, message.gain, message.muted);
-          applyWorkletGain(message.gain, message.muted);
+          if (workletChainsByCsrc.has(message.csrc)) {
+            applyWorkletCsrcGain(message.csrc, message.gain, message.muted);
+          } else {
+            engine.setCsrcGain(message.csrc, message.gain, message.muted);
+          }
           break;
         case 'RESET_ALL':
           engine.resetAll();
-          applyWorkletGain(AUDIO_LIMITS.DEFAULT_GAIN, false);
+          resetAllWorkletChains();
           break;
       }
     });
@@ -1077,6 +1296,7 @@ export default defineContentScript({
     window.addEventListener('pagehide', () => {
       window.removeEventListener('pointerdown', resumeOnGesture, { capture: true });
       window.removeEventListener('keydown', resumeOnGesture, { capture: true });
+      stopWorkletPolling();
       trackedHostElements.clear();
       trackedHostAudioSources.clear();
       aliasedManagedTrackIds.clear();
@@ -1084,6 +1304,10 @@ export default defineContentScript({
       sinkIdElements.clear();
       workletNodeNames.clear();
       trackedNetEqNodes.clear();
+      workletChainsBySlotId.clear();
+      workletChainsByCsrc.clear();
+      workletCsrcPrefs.clear();
+      workletSlotPrefs.clear();
       delete globalWin.__callmixerDiag;
       delete globalWin.__callmixerDeepDiag;
       if (silentTrackContext && silentTrackContext.state !== 'closed') {

@@ -13,7 +13,11 @@ export interface CsrcCorrelatorOptions {
   readonly minTickIntervalMs?: number;
   readonly domSpeakerConfirmTicks?: number;
   readonly soleUnmutedConfirmTicks?: number;
-  readonly onMappingResolved?: (participantId: string, csrc: number) => void;
+  readonly onMappingResolved?: (
+    participantId: string,
+    csrc: number,
+    previousCsrc?: number | null,
+  ) => void;
 }
 
 interface CandidateScoreState {
@@ -34,7 +38,11 @@ export class CsrcCorrelator {
   private readonly domSpeakerConfirmTicks: number;
   private readonly soleUnmutedConfirmTicks: number;
   private readonly onMappingResolved:
-    | ((participantId: string, csrc: number) => void)
+    | ((
+        participantId: string,
+        csrc: number,
+        previousCsrc?: number | null,
+      ) => void)
     | undefined;
 
   private slots: AudioSlotState[] = [];
@@ -151,14 +159,20 @@ export class CsrcCorrelator {
   private evaluate(now: number): void {
     this.pruneStaleActivity(now);
 
+    const activeAllCsrcs: number[] = [];
     const activeUnmappedCsrcs: number[] = [];
     for (const [csrc, activeAt] of this.lastCsrcActiveAt.entries()) {
-      if (
-        now - activeAt <= this.activityWindowMs &&
-        !this.csrcToParticipant.has(csrc)
-      ) {
-        activeUnmappedCsrcs.push(csrc);
+      if (now - activeAt <= this.activityWindowMs) {
+        activeAllCsrcs.push(csrc);
+        if (!this.csrcToParticipant.has(csrc)) {
+          activeUnmappedCsrcs.push(csrc);
+        }
       }
+    }
+
+    if (activeUnmappedCsrcs.length === 0) {
+      this.evaluateSlotTakeover(activeAllCsrcs, now);
+      return;
     }
 
     // Strict anti-crosstalk rule: never guess when multiple unmapped CSRCs speak together.
@@ -179,6 +193,7 @@ export class CsrcCorrelator {
     }
 
     if (unmappedRemotes.length === 0) {
+      this.evaluateSlotMigration(activeCsrc, now);
       return;
     }
 
@@ -244,6 +259,91 @@ export class CsrcCorrelator {
     }
   }
 
+  private isCsrcRecentlyActive(csrc: number, now: number): boolean {
+    const activeAt = this.lastCsrcActiveAt.get(csrc);
+    return activeAt !== undefined && now - activeAt <= this.activityWindowMs;
+  }
+
+  private evaluateSlotMigration(activeCsrc: number, now: number): void {
+    const dormantMapped: ParticipantSnapshot[] = [];
+    for (const participant of this.remoteParticipants.values()) {
+      const boundCsrc = this.participantToCsrc.get(participant.participantId);
+      if (
+        boundCsrc !== undefined &&
+        boundCsrc !== activeCsrc &&
+        !this.isCsrcRecentlyActive(boundCsrc, now)
+      ) {
+        dormantMapped.push(participant);
+      }
+    }
+
+    if (dormantMapped.length === 0) return;
+
+    // 1-on-1 slot migration: sole remote moved to a different output slot.
+    const soleDormant = dormantMapped[0];
+    if (
+      this.remoteParticipants.size === 1 &&
+      dormantMapped.length === 1 &&
+      soleDormant &&
+      soleDormant.isRemoteMuted !== true
+    ) {
+      this.confirmMapping(soleDormant.participantId, activeCsrc);
+      return;
+    }
+
+    const speakingMapped = dormantMapped.filter((participant) => {
+      if (participant.isRemoteMuted === true) return false;
+      const spokenAt = this.lastParticipantSpeakingAt.get(participant.participantId);
+      return spokenAt !== undefined && now - spokenAt <= this.activityWindowMs;
+    });
+
+    if (speakingMapped.length === 1 && speakingMapped[0]) {
+      this.recordEvidence(
+        speakingMapped[0].participantId,
+        activeCsrc,
+        this.domSpeakerConfirmTicks,
+        now,
+      );
+    }
+  }
+
+  private evaluateSlotTakeover(activeAllCsrcs: number[], now: number): void {
+    if (activeAllCsrcs.length !== 1) return;
+    const activeCsrc = activeAllCsrcs[0];
+    if (activeCsrc === undefined) return;
+
+    const currentOwnerId = this.csrcToParticipant.get(activeCsrc);
+    if (!currentOwnerId) return;
+
+    const currentOwner = this.remoteParticipants.get(currentOwnerId);
+    const ownerSpokenAt = this.lastParticipantSpeakingAt.get(currentOwnerId);
+    const ownerIsQuiet =
+      !currentOwner ||
+      currentOwner.isRemoteMuted === true ||
+      ownerSpokenAt === undefined ||
+      now - ownerSpokenAt > this.activityWindowMs * 2;
+    if (!ownerIsQuiet) return;
+
+    const speakingUnmapped: ParticipantSnapshot[] = [];
+    for (const participant of this.remoteParticipants.values()) {
+      if (this.participantToCsrc.has(participant.participantId)) continue;
+      if (participant.isRemoteMuted === true) continue;
+      const spokenAt = this.lastParticipantSpeakingAt.get(participant.participantId);
+      if (spokenAt !== undefined && now - spokenAt <= this.activityWindowMs) {
+        speakingUnmapped.push(participant);
+      }
+    }
+
+    if (speakingUnmapped.length === 1 && speakingUnmapped[0]) {
+      this.recordEvidence(
+        speakingUnmapped[0].participantId,
+        activeCsrc,
+        this.domSpeakerConfirmTicks,
+        now,
+      );
+    }
+  }
+
   private recordEvidence(
     participantId: string,
     csrc: number,
@@ -299,7 +399,7 @@ export class CsrcCorrelator {
       scores.delete(csrc);
     }
 
-    this.onMappingResolved?.(participantId, csrc);
+    this.onMappingResolved?.(participantId, csrc, previousCsrc ?? null);
   }
 
   private pruneStaleActivity(now: number): void {

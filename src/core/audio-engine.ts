@@ -42,17 +42,26 @@ interface ManagedTrackNode {
   cleanupListeners: () => void;
 }
 
-function clampGain(gain: number): number {
+export function clampGain(gain: number): number {
   if (!Number.isFinite(gain)) return AUDIO_LIMITS.DEFAULT_GAIN;
   return Math.min(AUDIO_LIMITS.MAX_GAIN, Math.max(AUDIO_LIMITS.MIN_GAIN, gain));
 }
 
-function configureSoftLimiter(limiter: DynamicsCompressorNode): void {
-  limiter.threshold.value = -3;
-  limiter.knee.value = 6;
+export function uiGainToAudioGain(uiGain: number): number {
+  const clamped = clampGain(uiGain);
+  if (clamped <= 0) return 0;
+  if (clamped <= 1) {
+    return Math.pow(clamped, 1.6);
+  }
+  return Math.pow(4, clamped - 1);
+}
+
+export function configureSoftLimiter(limiter: DynamicsCompressorNode): void {
+  limiter.threshold.value = -1.5;
+  limiter.knee.value = 3;
   limiter.ratio.value = 12;
-  limiter.attack.value = 0.003;
-  limiter.release.value = 0.15;
+  limiter.attack.value = 0.002;
+  limiter.release.value = 0.12;
 }
 
 export class AudioEngine {
@@ -512,7 +521,7 @@ export class AudioEngine {
 
   private applyGainRamp(node: ManagedTrackNode): void {
     if (!this.ctx) return;
-    const target = node.slot.muted ? 0 : node.slot.gain;
+    const target = node.slot.muted ? 0 : uiGainToAudioGain(node.slot.gain);
     const now = this.ctx.currentTime;
     const param = node.gain.gain;
     param.cancelScheduledValues(now);

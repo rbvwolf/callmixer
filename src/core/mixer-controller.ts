@@ -55,7 +55,11 @@ export class MixerController {
   private readonly hydratedParticipants = new Set<string>();
   private readonly userEditedParticipants = new Set<string>();
   private readonly lastSlotsById = new Map<string, AudioSlotState>();
+  private readonly fallbackSlotIdsByParticipant = new Map<string, Set<string>>();
+  private readonly pendingVolumeDispatches = new Map<string, VolumePreference>();
+  private readonly lastDispatchedByParticipant = new Map<string, VolumePreference>();
 
+  private dispatchFrameId: number | null = null;
   private engineStatus: EngineStatusSnapshot | null = null;
   private unsubscribeBridge: (() => void) | null = null;
   private started = false;
@@ -71,8 +75,8 @@ export class MixerController {
     this.correlator =
       deps.correlator ??
       new CsrcCorrelator({
-        onMappingResolved: (participantId, csrc) => {
-          this.handleMappingResolved(participantId, csrc);
+        onMappingResolved: (participantId, csrc, previousCsrc) => {
+          this.handleMappingResolved(participantId, csrc, previousCsrc ?? null);
         },
       });
 
@@ -129,10 +133,13 @@ export class MixerController {
     this.unsubscribeBridge?.();
     this.unsubscribeBridge = null;
 
+    this.cancelPendingDispatches();
     this.adapter.stop();
     this.menu.destroy();
     this.bridge.destroy();
     this.lastSlotsById.clear();
+    this.fallbackSlotIdsByParticipant.clear();
+    this.lastDispatchedByParticipant.clear();
     void this.storage.flush();
   }
 
@@ -154,7 +161,7 @@ export class MixerController {
       case 'AUDIO_SLOTS_UPDATE':
         this.lastSlotsById.clear();
         for (const slot of message.slots) {
-          this.lastSlotsById.set(slot.slotId, slot);
+          this.lastSlotsById.set(slot.slotId, { ...slot });
         }
         this.correlator.updateSlots(message.slots);
         this.applySingleSlotFallbackIfReady();
@@ -220,17 +227,51 @@ export class MixerController {
     }
   }
 
-  private handleMappingResolved(participantId: string, csrc: number): void {
+  private handleMappingResolved(
+    participantId: string,
+    csrc: number,
+    previousCsrc: number | null = null,
+  ): void {
     if (this.destroyed) return;
 
     const pref = this.prefsByParticipant.get(participantId);
     if (pref) {
-      this.bridge.send({
-        type: 'SET_CSRC_GAIN',
-        csrc,
-        gain: pref.gain,
-        muted: pref.muted,
+      this.sendCsrcGain(csrc, pref);
+    } else if (this.hasNonDefaultSlotForCsrc(csrc)) {
+      this.sendCsrcGain(csrc, {
+        gain: AUDIO_LIMITS.DEFAULT_GAIN,
+        muted: false,
       });
+    }
+
+    if (
+      previousCsrc !== null &&
+      previousCsrc !== csrc &&
+      this.correlator.getParticipantForCsrc(previousCsrc) === null &&
+      this.hasNonDefaultSlotForCsrc(previousCsrc)
+    ) {
+      this.sendCsrcGain(previousCsrc, {
+        gain: AUDIO_LIMITS.DEFAULT_GAIN,
+        muted: false,
+      });
+    }
+
+    const fallbackSlots = this.fallbackSlotIdsByParticipant.get(participantId);
+    if (fallbackSlots) {
+      this.fallbackSlotIdsByParticipant.delete(participantId);
+      const defaultPref: VolumePreference = {
+        gain: AUDIO_LIMITS.DEFAULT_GAIN,
+        muted: false,
+      };
+      for (const slotId of fallbackSlots) {
+        const slot = this.lastSlotsById.get(slotId);
+        if (slot && slot.csrc === csrc) continue;
+        if (slot?.csrc !== null && slot?.csrc !== undefined) {
+          const owner = this.correlator.getParticipantForCsrc(slot.csrc);
+          if (owner && this.prefsByParticipant.has(owner)) continue;
+        }
+        this.sendSlotGainIfChanged(slotId, defaultPref);
+      }
     }
 
     if (this.menu.getActiveParticipantId() === participantId) {
@@ -244,9 +285,11 @@ export class MixerController {
     for (const [participantId, pref] of this.prefsByParticipant.entries()) {
       const target = this.correlator.resolveAudioTarget(participantId);
       if (target.kind === 'single-slot') {
+        this.trackFallbackSlot(participantId, target.slotId);
         this.sendSlotGainIfChanged(target.slotId, pref);
       } else if (target.kind === 'all-slots') {
         for (const slotId of target.slotIds) {
+          this.trackFallbackSlot(participantId, slotId);
           this.sendSlotGainIfChanged(slotId, pref);
         }
       }
@@ -262,12 +305,52 @@ export class MixerController {
     ) {
       return;
     }
+    if (current) {
+      current.gain = pref.gain;
+      current.muted = pref.muted;
+    }
     this.bridge.send({
       type: 'SET_SLOT_GAIN',
       slotId,
       gain: pref.gain,
       muted: pref.muted,
     });
+  }
+
+  private sendCsrcGain(csrc: number, pref: VolumePreference): void {
+    for (const slot of this.lastSlotsById.values()) {
+      if (slot.csrc === csrc) {
+        slot.gain = pref.gain;
+        slot.muted = pref.muted;
+      }
+    }
+    this.bridge.send({
+      type: 'SET_CSRC_GAIN',
+      csrc,
+      gain: pref.gain,
+      muted: pref.muted,
+    });
+  }
+
+  private hasNonDefaultSlotForCsrc(csrc: number): boolean {
+    for (const slot of this.lastSlotsById.values()) {
+      if (
+        slot.csrc === csrc &&
+        (Math.abs(slot.gain - AUDIO_LIMITS.DEFAULT_GAIN) >= 0.0005 || slot.muted)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private trackFallbackSlot(participantId: string, slotId: string): void {
+    let slots = this.fallbackSlotIdsByParticipant.get(participantId);
+    if (!slots) {
+      slots = new Set<string>();
+      this.fallbackSlotIdsByParticipant.set(participantId, slots);
+    }
+    slots.add(slotId);
   }
 
   private readonly handleContextMenu = (event: MouseEvent): void => {
@@ -346,7 +429,7 @@ export class MixerController {
       this.storageKeyByParticipant.get(participantId) ?? `id:${participantId}`;
     void this.storage.set(this.adapter.platform, storageKey, pref);
 
-    this.dispatchParticipantVolume(participantId, pref);
+    this.scheduleParticipantVolumeDispatch(participantId, pref);
   }
 
   private handleResetParticipant(participantId: string): void {
@@ -354,6 +437,9 @@ export class MixerController {
 
     this.userEditedParticipants.add(participantId);
     this.prefsByParticipant.delete(participantId);
+    this.pendingVolumeDispatches.delete(participantId);
+    this.fallbackSlotIdsByParticipant.delete(participantId);
+    this.lastDispatchedByParticipant.delete(participantId);
 
     const storageKey =
       this.storageKeyByParticipant.get(participantId) ?? `id:${participantId}`;
@@ -368,9 +454,65 @@ export class MixerController {
   private handleResetAll(): void {
     if (this.destroyed) return;
 
+    this.cancelPendingDispatches();
     this.prefsByParticipant.clear();
+    this.fallbackSlotIdsByParticipant.clear();
+    this.lastDispatchedByParticipant.clear();
     void this.storage.clearAll();
     this.bridge.send({ type: 'RESET_ALL' });
+  }
+
+  private scheduleParticipantVolumeDispatch(
+    participantId: string,
+    pref: VolumePreference,
+  ): void {
+    const prev = this.lastDispatchedByParticipant.get(participantId);
+    const isImmediate =
+      this.dispatchFrameId === null ||
+      !prev ||
+      prev.muted !== pref.muted ||
+      pref.gain === AUDIO_LIMITS.MIN_GAIN ||
+      pref.gain === AUDIO_LIMITS.DEFAULT_GAIN ||
+      typeof this.win.requestAnimationFrame !== 'function';
+
+    if (isImmediate) {
+      this.pendingVolumeDispatches.delete(participantId);
+      this.lastDispatchedByParticipant.set(participantId, { ...pref });
+      this.dispatchParticipantVolume(participantId, pref);
+      if (
+        this.dispatchFrameId === null &&
+        typeof this.win.requestAnimationFrame === 'function'
+      ) {
+        this.dispatchFrameId = this.win.requestAnimationFrame(() => {
+          this.flushPendingVolumeDispatches();
+        });
+      }
+      return;
+    }
+
+    this.pendingVolumeDispatches.set(participantId, pref);
+  }
+
+  private flushPendingVolumeDispatches(): void {
+    this.dispatchFrameId = null;
+    if (this.destroyed || this.pendingVolumeDispatches.size === 0) return;
+    const batch = Array.from(this.pendingVolumeDispatches.entries());
+    this.pendingVolumeDispatches.clear();
+    for (const [participantId, pref] of batch) {
+      this.lastDispatchedByParticipant.set(participantId, { ...pref });
+      this.dispatchParticipantVolume(participantId, pref);
+    }
+  }
+
+  private cancelPendingDispatches(): void {
+    if (
+      this.dispatchFrameId !== null &&
+      typeof this.win.cancelAnimationFrame === 'function'
+    ) {
+      this.win.cancelAnimationFrame(this.dispatchFrameId);
+    }
+    this.dispatchFrameId = null;
+    this.pendingVolumeDispatches.clear();
   }
 
   private dispatchParticipantVolume(
@@ -379,16 +521,19 @@ export class MixerController {
   ): void {
     const target = this.correlator.resolveAudioTarget(participantId);
     if (target.kind === 'csrc') {
-      this.bridge.send({
-        type: 'SET_CSRC_GAIN',
-        csrc: target.csrc,
-        gain: pref.gain,
-        muted: pref.muted,
-      });
+      this.sendCsrcGain(target.csrc, pref);
       return;
     }
 
     if (target.kind === 'single-slot') {
+      if (!isDefaultPreference(pref)) {
+        this.trackFallbackSlot(participantId, target.slotId);
+      }
+      const current = this.lastSlotsById.get(target.slotId);
+      if (current) {
+        current.gain = pref.gain;
+        current.muted = pref.muted;
+      }
       this.bridge.send({
         type: 'SET_SLOT_GAIN',
         slotId: target.slotId,
@@ -400,6 +545,14 @@ export class MixerController {
 
     if (target.kind === 'all-slots') {
       for (const slotId of target.slotIds) {
+        if (!isDefaultPreference(pref)) {
+          this.trackFallbackSlot(participantId, slotId);
+        }
+        const current = this.lastSlotsById.get(slotId);
+        if (current) {
+          current.gain = pref.gain;
+          current.muted = pref.muted;
+        }
         this.bridge.send({
           type: 'SET_SLOT_GAIN',
           slotId,

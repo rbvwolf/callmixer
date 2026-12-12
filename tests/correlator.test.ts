@@ -67,7 +67,7 @@ describe('CsrcCorrelator', () => {
       csrc: 101,
     });
     expect(onMappingResolved).toHaveBeenCalledTimes(1);
-    expect(onMappingResolved).toHaveBeenCalledWith('p1', 101);
+    expect(onMappingResolved).toHaveBeenCalledWith('p1', 101, null);
   });
 
   it('Anti-crosstalk: does not bind when 2 unmapped CSRCs or 2 unmapped DOM speakers are active simultaneously', () => {
@@ -141,7 +141,7 @@ describe('CsrcCorrelator', () => {
     correlator.updateSlots([makeSlot('0', { csrc: 404, audioLevel: 0.14 })], 1200);
     expect(correlator.getCsrcForParticipant('p2')).toBe(404);
     expect(onMappingResolved).toHaveBeenCalledTimes(1);
-    expect(onMappingResolved).toHaveBeenCalledWith('p2', 404);
+    expect(onMappingResolved).toHaveBeenCalledWith('p2', 404, null);
   });
 
   it('Tier 3: 1-on-1 instant CSRC bind and single-slot fallback when csrc is null', () => {
@@ -221,6 +221,29 @@ describe('CsrcCorrelator', () => {
       csrc: 505,
     });
     expect(onMappingResolved).toHaveBeenCalledTimes(1);
-    expect(onMappingResolved).toHaveBeenCalledWith('p1', 505);
+    expect(onMappingResolved).toHaveBeenCalledWith('p1', 505, null);
+  });
+
+  it('passes previousCsrc when a participant is re-mapped to a new CSRC', () => {
+    const onMappingResolved = vi.fn();
+    const correlator = new CsrcCorrelator({ onMappingResolved });
+
+    const participants = [
+      makeParticipant('p1', { isSpeaking: false, isRemoteMuted: false }),
+    ];
+
+    // Initial 1-on-1 instant bind to CSRC 101
+    correlator.updateParticipants(participants, 1000);
+    correlator.updateSlots([makeSlot('0', { csrc: 101, audioLevel: 0.12 })], 1000);
+    expect(onMappingResolved).toHaveBeenCalledWith('p1', 101, null);
+
+    // Re-map to new CSRC 202 after 2 unambiguous ticks >= 80ms apart
+    correlator.updateParticipants(participants, 2000);
+    correlator.updateSlots([makeSlot('0', { csrc: 202, audioLevel: 0.14 })], 2000);
+    correlator.updateParticipants(participants, 2100);
+    correlator.updateSlots([makeSlot('0', { csrc: 202, audioLevel: 0.15 })], 2100);
+
+    expect(correlator.getCsrcForParticipant('p1')).toBe(202);
+    expect(onMappingResolved).toHaveBeenLastCalledWith('p1', 202, 101);
   });
 });
