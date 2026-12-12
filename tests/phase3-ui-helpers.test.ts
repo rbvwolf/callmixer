@@ -45,13 +45,13 @@ describe('i18n', () => {
 });
 
 describe('context menu pure helpers', () => {
-  it('snaps slider values within 95%–105% to 100% unless bypassed', () => {
-    expect(snapVolumePercent(94)).toBe(94);
-    expect(snapVolumePercent(95)).toBe(100);
+  it('snaps slider values within 97%–103% to 100% unless bypassed', () => {
+    expect(snapVolumePercent(96)).toBeLessThan(100);
+    expect(snapVolumePercent(97)).toBe(100);
     expect(snapVolumePercent(98)).toBe(100);
     expect(snapVolumePercent(100)).toBe(100);
-    expect(snapVolumePercent(105)).toBe(100);
-    expect(snapVolumePercent(106)).toBe(106);
+    expect(snapVolumePercent(103)).toBe(100);
+    expect(snapVolumePercent(104)).toBeGreaterThan(100);
     expect(snapVolumePercent(98, true)).toBe(98);
   });
 

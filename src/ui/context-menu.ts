@@ -4,9 +4,14 @@ import { CONTEXT_MENU_STYLES } from './styles';
 export const MIN_VOLUME_PERCENT = 0;
 export const MAX_VOLUME_PERCENT = 200;
 export const DEFAULT_VOLUME_PERCENT = 100;
-export const SNAP_MIN_PERCENT = 95;
-export const SNAP_MAX_PERCENT = 105;
+export const SNAP_STEP_PERCENT = 10;
+export const SNAP_STEP_RADIUS = 1.25;
+export const SNAP_DEFAULT_RADIUS = 3;
+export const SNAP_MIN_PERCENT = DEFAULT_VOLUME_PERCENT - SNAP_DEFAULT_RADIUS;
+export const SNAP_MAX_PERCENT = DEFAULT_VOLUME_PERCENT + SNAP_DEFAULT_RADIUS;
 
+const EDGE_SNAP_RADIUS = 0.5;
+const SLIDER_INPUT_STEP = '0.1';
 const VIEWPORT_MARGIN_PX = 8;
 const DEFAULT_MENU_WIDTH_PX = 268;
 const DEFAULT_MENU_HEIGHT_PX = 236;
@@ -102,6 +107,16 @@ export function percentToGain(percent: number): number {
   return Math.round(clamped) / 100;
 }
 
+function getDetentRadius(mark: number): number {
+  if (mark === DEFAULT_VOLUME_PERCENT) {
+    return SNAP_DEFAULT_RADIUS;
+  }
+  if (mark === MIN_VOLUME_PERCENT || mark === MAX_VOLUME_PERCENT) {
+    return EDGE_SNAP_RADIUS;
+  }
+  return SNAP_STEP_RADIUS;
+}
+
 export function snapVolumePercent(
   rawPercent: number,
   bypassSnap = false,
@@ -111,16 +126,37 @@ export function snapVolumePercent(
   }
   const clamped = Math.max(
     MIN_VOLUME_PERCENT,
-    Math.min(MAX_VOLUME_PERCENT, Math.round(rawPercent)),
+    Math.min(MAX_VOLUME_PERCENT, rawPercent),
   );
-  if (
-    !bypassSnap &&
-    clamped >= SNAP_MIN_PERCENT &&
-    clamped <= SNAP_MAX_PERCENT
-  ) {
-    return DEFAULT_VOLUME_PERCENT;
+  if (bypassSnap) {
+    return Math.round(clamped);
   }
-  return clamped;
+  if (clamped <= MIN_VOLUME_PERCENT + EDGE_SNAP_RADIUS) {
+    return MIN_VOLUME_PERCENT;
+  }
+  if (clamped >= MAX_VOLUME_PERCENT - EDGE_SNAP_RADIUS) {
+    return MAX_VOLUME_PERCENT;
+  }
+
+  // Piecewise magnetic detents on every 10% mark (stronger at 100%)
+  // while keeping all intermediate integers (e.g. 9, 11) continuously reachable.
+  const lowMark =
+    Math.floor(clamped / SNAP_STEP_PERCENT) * SNAP_STEP_PERCENT;
+  const highMark = lowMark + SNAP_STEP_PERCENT;
+  const lowEdge = lowMark + getDetentRadius(lowMark);
+  const highEdge = highMark - getDetentRadius(highMark);
+
+  if (clamped <= lowEdge) {
+    return lowMark;
+  }
+  if (clamped >= highEdge) {
+    return highMark;
+  }
+
+  const ratio = (clamped - lowEdge) / (highEdge - lowEdge);
+  const innerSteps = SNAP_STEP_PERCENT - 1;
+  const offset = Math.min(innerSteps - 1, Math.floor(ratio * innerSteps));
+  return lowMark + 1 + offset;
 }
 
 export function clampMenuPosition(
@@ -397,10 +433,11 @@ export class CallMixerContextMenu {
     slider.type = 'range';
     slider.min = String(MIN_VOLUME_PERCENT);
     slider.max = String(MAX_VOLUME_PERCENT);
-    slider.step = '1';
+    slider.step = SLIDER_INPUT_STEP;
     slider.value = String(DEFAULT_VOLUME_PERCENT);
 
     slider.addEventListener('input', this.handleSliderInput);
+    slider.addEventListener('keydown', this.handleSliderKeyDown);
     slider.addEventListener('dblclick', this.handleResetSingle);
 
     sliderWrap.appendChild(detent);
@@ -629,28 +666,36 @@ export class CallMixerContextMenu {
     }
   }
 
-  private readonly handleSliderInput = (): void => {
+  private applySliderPercent(nextPercent: number): void {
     if (!this.state || !this.sliderEl) {
       return;
     }
 
-    const rawPercent = Number(this.sliderEl.value);
-    const snappedPercent = snapVolumePercent(rawPercent, this.altKeyPressed);
+    const clampedPercent = Math.max(
+      MIN_VOLUME_PERCENT,
+      Math.min(MAX_VOLUME_PERCENT, Math.round(nextPercent)),
+    );
+    const nextMuted = clampedPercent === 0;
+    const nextGain = nextMuted
+      ? percentToGain(this.state.lastNonZeroPercent)
+      : percentToGain(clampedPercent);
 
-    if (snappedPercent === 0) {
-      this.state.muted = true;
-      // Preserve lastNonZeroPercent so unmuting restores the previous level
-      this.state.gain = percentToGain(this.state.lastNonZeroPercent);
-    } else {
-      this.state.muted = false;
-      this.state.lastNonZeroPercent = snappedPercent;
-      this.state.gain = percentToGain(snappedPercent);
+    if (this.state.muted === nextMuted && this.state.gain === nextGain) {
+      // Keep the range thumb visually pinned on the active magnetic detent
+      this.sliderEl.value = String(clampedPercent);
+      return;
     }
+
+    this.state.muted = nextMuted;
+    if (!nextMuted) {
+      this.state.lastNonZeroPercent = clampedPercent;
+    }
+    this.state.gain = nextGain;
 
     this.state.hasAnyCustomVolumes =
       this.state.hasAnyCustomVolumes ||
       this.state.muted ||
-      snappedPercent !== DEFAULT_VOLUME_PERCENT;
+      clampedPercent !== DEFAULT_VOLUME_PERCENT;
 
     this.renderState();
     this.callbacks.onVolumeChange(
@@ -658,6 +703,58 @@ export class CallMixerContextMenu {
       this.state.gain,
       this.state.muted,
     );
+  }
+
+  private readonly handleSliderInput = (): void => {
+    if (!this.state || !this.sliderEl) {
+      return;
+    }
+
+    const rawPercent = Number(this.sliderEl.value);
+    const snappedPercent = snapVolumePercent(rawPercent, this.altKeyPressed);
+    this.applySliderPercent(snappedPercent);
+  };
+
+  private readonly handleSliderKeyDown = (event: KeyboardEvent): void => {
+    if (
+      !this.state ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey
+    ) {
+      return;
+    }
+
+    const currentPercent = this.state.muted ? 0 : gainToPercent(this.state.gain);
+    let nextPercent: number | null = null;
+
+    switch (event.key) {
+      case 'ArrowLeft':
+      case 'ArrowDown':
+        nextPercent = currentPercent - 1;
+        break;
+      case 'ArrowRight':
+      case 'ArrowUp':
+        nextPercent = currentPercent + 1;
+        break;
+      case 'PageDown':
+        nextPercent = currentPercent - SNAP_STEP_PERCENT;
+        break;
+      case 'PageUp':
+        nextPercent = currentPercent + SNAP_STEP_PERCENT;
+        break;
+      case 'Home':
+        nextPercent = MIN_VOLUME_PERCENT;
+        break;
+      case 'End':
+        nextPercent = MAX_VOLUME_PERCENT;
+        break;
+      default:
+        return;
+    }
+
+    event.preventDefault();
+    this.applySliderPercent(nextPercent);
   };
 
   private readonly handleToggleMute = (): void => {
