@@ -80,8 +80,11 @@ export class ParticipantStorage {
   private readonly now: () => number;
   private cache: Map<string, StoredParticipantPref> = new Map();
   private loaded = false;
+  private loadPromise: Promise<void> | null = null;
   private dirty = false;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly pendingOps = new Set<Promise<unknown>>();
+  private activeFlush: Promise<void> | null = null;
 
   constructor(options?: {
     backend?: StorageBackend;
@@ -97,27 +100,43 @@ export class ParticipantStorage {
 
   async load(): Promise<void> {
     if (this.loaded) return;
-    const raw = await this.backend.get(STORAGE_LIMITS.STORAGE_KEY);
-    this.cache.clear();
-
-    if (isRecord(raw)) {
-      const sorted = Object.entries(raw)
-        .filter((pair): pair is [string, StoredParticipantPref] => isValidStoredPref(pair[1]))
-        .sort(([, a], [, b]) => a.lastSeen - b.lastSeen);
-
-      for (const [hashedKey, entry] of sorted) {
-        const gain = clampGain(entry.gain);
-        if (gain === AUDIO_LIMITS.DEFAULT_GAIN && !entry.muted) continue;
-        this.cache.set(hashedKey, {
-          gain,
-          muted: entry.muted,
-          lastSeen: entry.lastSeen,
-        });
-      }
-      this.evictIfNeeded();
+    if (this.loadPromise) {
+      await this.loadPromise;
+      return;
     }
 
-    this.loaded = true;
+    const loading = (async (): Promise<void> => {
+      const raw = await this.backend.get(STORAGE_LIMITS.STORAGE_KEY);
+      this.cache.clear();
+
+      if (isRecord(raw)) {
+        const sorted = Object.entries(raw)
+          .filter((pair): pair is [string, StoredParticipantPref] => isValidStoredPref(pair[1]))
+          .sort(([, a], [, b]) => a.lastSeen - b.lastSeen);
+
+        for (const [hashedKey, entry] of sorted) {
+          const gain = clampGain(entry.gain);
+          if (gain === AUDIO_LIMITS.DEFAULT_GAIN && !entry.muted) continue;
+          this.cache.set(hashedKey, {
+            gain,
+            muted: entry.muted,
+            lastSeen: entry.lastSeen,
+          });
+        }
+        this.evictIfNeeded();
+      }
+
+      this.loaded = true;
+    })();
+
+    this.loadPromise = loading;
+    try {
+      await loading;
+    } finally {
+      if (this.loadPromise === loading) {
+        this.loadPromise = null;
+      }
+    }
   }
 
   async get(
@@ -140,6 +159,14 @@ export class ParticipantStorage {
   }
 
   async set(
+    platform: CallMixerPlatform,
+    rawParticipantKey: string,
+    pref: { gain: number; muted: boolean },
+  ): Promise<StoredParticipantPref | null> {
+    return this.trackOp(this.setInternal(platform, rawParticipantKey, pref));
+  }
+
+  private async setInternal(
     platform: CallMixerPlatform,
     rawParticipantKey: string,
     pref: { gain: number; muted: boolean },
@@ -174,6 +201,13 @@ export class ParticipantStorage {
     platform: CallMixerPlatform,
     rawParticipantKey: string,
   ): Promise<void> {
+    return this.trackOp(this.removeInternal(platform, rawParticipantKey));
+  }
+
+  private async removeInternal(
+    platform: CallMixerPlatform,
+    rawParticipantKey: string,
+  ): Promise<void> {
     await this.load();
     const hashedKey = await hashParticipantKey(platform, rawParticipantKey);
     if (!this.cache.delete(hashedKey)) return;
@@ -181,6 +215,10 @@ export class ParticipantStorage {
   }
 
   async clearAll(): Promise<void> {
+    return this.trackOp(this.clearAllInternal());
+  }
+
+  private async clearAllInternal(): Promise<void> {
     await this.load();
     if (this.cache.size === 0) return;
     this.cache.clear();
@@ -192,18 +230,52 @@ export class ParticipantStorage {
   }
 
   async flush(): Promise<void> {
-    if (this.flushTimer !== null) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = null;
+    if (this.activeFlush) {
+      await this.activeFlush;
+      if (this.pendingOps.size === 0 && !this.dirty) {
+        return;
+      }
     }
-    if (!this.dirty) return;
-    this.dirty = false;
 
-    const payload: StoredVolumeMap = {};
-    for (const [key, value] of this.cache.entries()) {
-      payload[key] = value;
+    const run = (async (): Promise<void> => {
+      while (this.pendingOps.size > 0 || this.dirty) {
+        if (this.pendingOps.size > 0) {
+          await Promise.allSettled(Array.from(this.pendingOps));
+        }
+
+        if (this.flushTimer !== null) {
+          clearTimeout(this.flushTimer);
+          this.flushTimer = null;
+        }
+
+        if (!this.dirty) {
+          continue;
+        }
+
+        this.dirty = false;
+        const payload: StoredVolumeMap = {};
+        for (const [key, value] of this.cache.entries()) {
+          payload[key] = value;
+        }
+        await this.backend.set(STORAGE_LIMITS.STORAGE_KEY, payload);
+      }
+    })();
+
+    this.activeFlush = run;
+    try {
+      await run;
+    } finally {
+      if (this.activeFlush === run) {
+        this.activeFlush = null;
+      }
     }
-    await this.backend.set(STORAGE_LIMITS.STORAGE_KEY, payload);
+  }
+
+  private trackOp<T>(promise: Promise<T>): Promise<T> {
+    this.pendingOps.add(promise);
+    return promise.finally(() => {
+      this.pendingOps.delete(promise);
+    });
   }
 
   private evictIfNeeded(): void {

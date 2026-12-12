@@ -10,6 +10,7 @@ export interface AudioEngineCallbacks {
   onStatusChange?: (snapshot: EngineStatusSnapshot) => void;
   onSlotsUpdate?: (slots: AudioSlotState[]) => void;
   onKeepAliveElement?: (element: HTMLAudioElement) => void;
+  onAudioContextCreated?: (ctx: AudioContext) => void;
 }
 
 export interface RegisterTrackParams {
@@ -32,23 +33,35 @@ interface ManagedTrackNode {
   source: MediaStreamAudioSourceNode;
   gain: GainNode;
   limiter: DynamicsCompressorNode;
+  analyser: AnalyserNode | null;
+  analyserData: Uint8Array<ArrayBuffer> | null;
   keepAliveAudio: HTMLAudioElement | null;
   lastCsrcTimestamp: number;
+  lastSourceSeenAt: number;
   boundCsrc: number | null;
   cleanupListeners: () => void;
 }
 
-function clampGain(gain: number): number {
+export function clampGain(gain: number): number {
   if (!Number.isFinite(gain)) return AUDIO_LIMITS.DEFAULT_GAIN;
   return Math.min(AUDIO_LIMITS.MAX_GAIN, Math.max(AUDIO_LIMITS.MIN_GAIN, gain));
 }
 
-function configureSoftLimiter(limiter: DynamicsCompressorNode): void {
-  limiter.threshold.value = -3;
-  limiter.knee.value = 6;
+export function uiGainToAudioGain(uiGain: number): number {
+  const clamped = clampGain(uiGain);
+  if (clamped <= 0) return 0;
+  if (clamped <= 1) {
+    return Math.pow(clamped, 1.6);
+  }
+  return Math.pow(4, clamped - 1);
+}
+
+export function configureSoftLimiter(limiter: DynamicsCompressorNode): void {
+  limiter.threshold.value = -1.5;
+  limiter.knee.value = 3;
   limiter.ratio.value = 12;
-  limiter.attack.value = 0.003;
-  limiter.release.value = 0.15;
+  limiter.attack.value = 0.002;
+  limiter.release.value = 0.12;
 }
 
 export class AudioEngine {
@@ -58,6 +71,7 @@ export class AudioEngine {
   private readonly tracks = new Map<string, ManagedTrackNode>();
   private readonly csrcPrefs = new Map<number, CsrcPreference>();
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private preferredSinkId = '';
   private destroyed = false;
 
   constructor(options?: {
@@ -92,6 +106,38 @@ export class AudioEngine {
     return this.tracks.has(trackId);
   }
 
+  setSinkId(sinkId: string): void {
+    if (this.destroyed || typeof sinkId !== 'string') return;
+    this.preferredSinkId = sinkId;
+    if (this.ctx) {
+      this.applySinkId(this.ctx, sinkId);
+    }
+  }
+
+  getDiagnostics(): Record<string, unknown> {
+    return {
+      status: this.getStatus(),
+      ctxState: this.ctx?.state ?? null,
+      sampleRate: this.ctx?.sampleRate ?? null,
+      sinkId: this.preferredSinkId || 'default',
+      slots: Array.from(this.tracks.values(), (node) => ({
+        mid: node.slot.mid,
+        streamId: node.slot.streamId,
+        remoteMuted: node.slot.remoteMuted,
+        trackEnabled: node.track.enabled,
+        trackMuted: node.track.muted,
+        trackReadyState: node.track.readyState,
+        keepAlivePaused: node.keepAliveAudio?.paused ?? null,
+        keepAliveMuted: node.keepAliveAudio?.muted ?? null,
+        gainSlot: node.slot.gain,
+        gainParam: Number(node.gain.gain.value.toFixed(3)),
+        muted: node.slot.muted,
+        csrc: node.slot.csrc,
+        rms: Number(this.measureAnalyserLevel(node).toFixed(4)),
+      })),
+    };
+  }
+
   async resume(): Promise<AudioEngineStatus> {
     if (this.destroyed) return 'closed';
     if (!this.ctx) return 'idle';
@@ -102,6 +148,7 @@ export class AudioEngine {
         // Autoplay policy may reject before a user gesture.
       }
     }
+    this.resumeKeepAliveElements();
     this.emitStatus();
     return this.getStatus();
   }
@@ -132,6 +179,16 @@ export class AudioEngine {
     const limiter = ctx.createDynamicsCompressor();
     configureSoftLimiter(limiter);
     gain.gain.value = AUDIO_LIMITS.DEFAULT_GAIN;
+
+    let analyser: AnalyserNode | null = null;
+    let analyserData: Uint8Array<ArrayBuffer> | null = null;
+    if (typeof ctx.createAnalyser === 'function') {
+      analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.2;
+      analyserData = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+      source.connect(analyser);
+    }
 
     source.connect(gain);
     gain.connect(limiter);
@@ -170,8 +227,11 @@ export class AudioEngine {
       source,
       gain,
       limiter,
+      analyser,
+      analyserData,
       keepAliveAudio,
       lastCsrcTimestamp: 0,
+      lastSourceSeenAt: 0,
       boundCsrc: null,
       cleanupListeners: () => {
         track.removeEventListener('ended', onEnded);
@@ -195,8 +255,18 @@ export class AudioEngine {
     const node = this.tracks.get(slotId);
     if (!node || !this.ctx) return null;
 
-    node.slot.gain = clampGain(gain);
-    node.slot.muted = Boolean(muted);
+    this.resumeNodeKeepAlive(node);
+    const nextGain = clampGain(gain);
+    const nextMuted = Boolean(muted);
+    if (
+      Math.abs(node.slot.gain - nextGain) < 0.0005 &&
+      node.slot.muted === nextMuted
+    ) {
+      return { ...node.slot };
+    }
+
+    node.slot.gain = nextGain;
+    node.slot.muted = nextMuted;
     this.applyGainRamp(node);
     this.emitSlots();
     return { ...node.slot };
@@ -215,6 +285,7 @@ export class AudioEngine {
     let updated = false;
     for (const node of this.tracks.values()) {
       if (node.slot.csrc === csrc || node.boundCsrc === csrc) {
+        this.resumeNodeKeepAlive(node);
         node.slot.gain = clamped;
         node.slot.muted = nextMuted;
         this.applyGainRamp(node);
@@ -288,6 +359,10 @@ export class AudioEngine {
     if (!AudioCtx) return null;
 
     const ctx = new AudioCtx({ latencyHint: 'interactive' });
+    this.callbacks.onAudioContextCreated?.(ctx);
+    if (this.preferredSinkId) {
+      this.applySinkId(ctx, this.preferredSinkId);
+    }
     ctx.addEventListener('statechange', () => {
       this.emitStatus();
     });
@@ -296,16 +371,38 @@ export class AudioEngine {
     return ctx;
   }
 
+  private applySinkId(ctx: AudioContext, sinkId: string): void {
+    const sinkable = ctx as AudioContext & {
+      setSinkId?: (id: string) => Promise<void>;
+    };
+    if (typeof sinkable.setSinkId === 'function') {
+      void sinkable.setSinkId(sinkId).catch(() => {});
+    }
+  }
+
   private createKeepAliveAudio(stream: MediaStream): HTMLAudioElement | null {
     if (typeof document === 'undefined') return null;
     // Chromium requires a muted <audio> sink for remote WebRTC streams to pump audio frames.
     const audio = document.createElement('audio');
     this.callbacks.onKeepAliveElement?.(audio);
     audio.muted = true;
+    audio.volume = 0;
     audio.autoplay = true;
     audio.srcObject = stream;
     void audio.play().catch(() => {});
     return audio;
+  }
+
+  private resumeNodeKeepAlive(node: ManagedTrackNode): void {
+    if (node.keepAliveAudio && node.keepAliveAudio.paused) {
+      void node.keepAliveAudio.play().catch(() => {});
+    }
+  }
+
+  private resumeKeepAliveElements(): void {
+    for (const node of this.tracks.values()) {
+      this.resumeNodeKeepAlive(node);
+    }
   }
 
   private ensurePolling(): void {
@@ -323,43 +420,59 @@ export class AudioEngine {
 
   private pollContributingSources(): void {
     if (this.destroyed || this.tracks.size === 0) return;
+    const now = Date.now();
     let changed = false;
 
     for (const node of this.tracks.values()) {
-      if (!node.receiver || typeof node.receiver.getContributingSources !== 'function') {
+      if (!node.receiver) {
         continue;
       }
-      const sources = node.receiver.getContributingSources();
-      let dominant: RTCRtpContributingSource | null = null;
 
-      for (const src of sources) {
-        if (src.timestamp <= node.lastCsrcTimestamp) continue;
-        if (!dominant) {
-          dominant = src;
-          continue;
-        }
-        const srcLevel = src.audioLevel ?? 0;
-        const domLevel = dominant.audioLevel ?? 0;
-        if (srcLevel > domLevel || (srcLevel === domLevel && src.timestamp > dominant.timestamp)) {
-          dominant = src;
-        }
+      const contributing =
+        typeof node.receiver.getContributingSources === 'function'
+          ? node.receiver.getContributingSources()
+          : [];
+      let dominant: { timestamp: number; source: number; audioLevel?: number } | null =
+        this.pickDominantSource(contributing, node.lastCsrcTimestamp);
+
+      // Google Meet uses dedicated per-slot SSRC streams without CSRC headers.
+      if (!dominant && typeof node.receiver.getSynchronizationSources === 'function') {
+        const syncSources = node.receiver.getSynchronizationSources();
+        dominant = this.pickDominantSource(syncSources, node.lastCsrcTimestamp);
       }
 
       let nextCsrc: number | null = null;
       let nextLevel = 0;
       if (dominant) {
         node.lastCsrcTimestamp = dominant.timestamp;
+        node.lastSourceSeenAt = now;
         nextCsrc = dominant.source;
-        nextLevel = dominant.audioLevel ?? 0;
+        nextLevel =
+          typeof dominant.audioLevel === 'number'
+            ? dominant.audioLevel
+            : this.measureAnalyserLevel(node);
+      } else if (node.boundCsrc !== null && now - node.lastSourceSeenAt <= 500) {
+        nextCsrc = node.boundCsrc;
+        nextLevel = node.slot.remoteMuted ? 0 : this.measureAnalyserLevel(node);
+      } else if (!node.slot.remoteMuted) {
+        nextLevel = this.measureAnalyserLevel(node);
       }
 
       if (nextCsrc !== null && nextCsrc !== node.boundCsrc) {
+        const previousBoundCsrc = node.boundCsrc;
         node.boundCsrc = nextCsrc;
         const pref = this.csrcPrefs.get(nextCsrc);
-        node.slot.gain = pref ? pref.gain : AUDIO_LIMITS.DEFAULT_GAIN;
-        node.slot.muted = pref ? pref.muted : false;
-        this.applyGainRamp(node);
-        changed = true;
+        if (pref) {
+          node.slot.gain = pref.gain;
+          node.slot.muted = pref.muted;
+          this.applyGainRamp(node);
+          changed = true;
+        } else if (previousBoundCsrc !== null) {
+          node.slot.gain = AUDIO_LIMITS.DEFAULT_GAIN;
+          node.slot.muted = false;
+          this.applyGainRamp(node);
+          changed = true;
+        }
       }
 
       if (node.slot.csrc !== nextCsrc || Math.abs(node.slot.audioLevel - nextLevel) > 0.005) {
@@ -374,9 +487,41 @@ export class AudioEngine {
     }
   }
 
+  private pickDominantSource(
+    sources: ReadonlyArray<{ timestamp: number; source: number; audioLevel?: number }>,
+    lastTimestamp: number,
+  ): { timestamp: number; source: number; audioLevel?: number } | null {
+    let dominant: { timestamp: number; source: number; audioLevel?: number } | null = null;
+    for (const src of sources) {
+      if (src.timestamp <= lastTimestamp) continue;
+      if (!dominant) {
+        dominant = src;
+        continue;
+      }
+      const srcLevel = src.audioLevel ?? 0;
+      const domLevel = dominant.audioLevel ?? 0;
+      if (srcLevel > domLevel || (srcLevel === domLevel && src.timestamp > dominant.timestamp)) {
+        dominant = src;
+      }
+    }
+    return dominant;
+  }
+
+  private measureAnalyserLevel(node: ManagedTrackNode): number {
+    if (!node.analyser || !node.analyserData) return 0;
+    node.analyser.getByteTimeDomainData(node.analyserData);
+    let sumSquares = 0;
+    for (let i = 0; i < node.analyserData.length; i += 1) {
+      const sample = ((node.analyserData[i] ?? 128) - 128) / 128;
+      sumSquares += sample * sample;
+    }
+    const rms = Math.sqrt(sumSquares / node.analyserData.length);
+    return Math.min(1, rms * 2.5);
+  }
+
   private applyGainRamp(node: ManagedTrackNode): void {
     if (!this.ctx) return;
-    const target = node.slot.muted ? 0 : node.slot.gain;
+    const target = node.slot.muted ? 0 : uiGainToAudioGain(node.slot.gain);
     const now = this.ctx.currentTime;
     const param = node.gain.gain;
     param.cancelScheduledValues(now);
@@ -386,6 +531,7 @@ export class AudioEngine {
 
   private disconnectNode(node: ManagedTrackNode): void {
     try {
+      node.analyser?.disconnect();
       node.source.disconnect();
       node.gain.disconnect();
       node.limiter.disconnect();
