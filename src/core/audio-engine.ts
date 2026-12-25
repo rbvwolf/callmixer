@@ -432,19 +432,23 @@ export class AudioEngine {
         typeof node.receiver.getContributingSources === 'function'
           ? node.receiver.getContributingSources()
           : [];
-      let dominant: { timestamp: number; source: number; audioLevel?: number } | null =
-        this.pickDominantSource(contributing, node.lastCsrcTimestamp);
+      let picked = this.pickDominantSource(contributing, node.lastCsrcTimestamp);
 
       // Google Meet uses dedicated per-slot SSRC streams without CSRC headers.
-      if (!dominant && typeof node.receiver.getSynchronizationSources === 'function') {
+      if (
+        !picked.dominant &&
+        this.mode !== 'single-mixed-csrc' &&
+        typeof node.receiver.getSynchronizationSources === 'function'
+      ) {
         const syncSources = node.receiver.getSynchronizationSources();
-        dominant = this.pickDominantSource(syncSources, node.lastCsrcTimestamp);
+        picked = this.pickDominantSource(syncSources, node.lastCsrcTimestamp);
       }
 
+      const dominant = picked.dominant;
       let nextCsrc: number | null = null;
       let nextLevel = 0;
       if (dominant) {
-        node.lastCsrcTimestamp = dominant.timestamp;
+        node.lastCsrcTimestamp = picked.maxTimestamp;
         node.lastSourceSeenAt = now;
         nextCsrc = dominant.source;
         nextLevel =
@@ -487,13 +491,47 @@ export class AudioEngine {
     }
   }
 
+  private isCsrcLocallyMuted(csrc: number): boolean {
+    const pref = this.csrcPrefs.get(csrc);
+    if (!pref) return false;
+    return pref.muted || pref.gain <= AUDIO_LIMITS.MIN_GAIN;
+  }
+
   private pickDominantSource(
     sources: ReadonlyArray<{ timestamp: number; source: number; audioLevel?: number }>,
     lastTimestamp: number,
-  ): { timestamp: number; source: number; audioLevel?: number } | null {
-    let dominant: { timestamp: number; source: number; audioLevel?: number } | null = null;
+  ): {
+    dominant: { timestamp: number; source: number; audioLevel?: number } | null;
+    maxTimestamp: number;
+  } {
+    let maxTimestamp = lastTimestamp;
+    const fresh: Array<{ timestamp: number; source: number; audioLevel?: number }> = [];
     for (const src of sources) {
       if (src.timestamp <= lastTimestamp) continue;
+      if (src.timestamp > maxTimestamp) {
+        maxTimestamp = src.timestamp;
+      }
+      fresh.push(src);
+    }
+    if (fresh.length === 0) {
+      return { dominant: null, maxTimestamp };
+    }
+
+    let pool = fresh;
+    if (this.mode === 'single-mixed-csrc' && fresh.length > 1) {
+      const activeSpeakers = fresh.filter(
+        (src) => src.audioLevel === undefined || src.audioLevel >= 0.015,
+      );
+      if (activeSpeakers.length > 1) {
+        const unmutedSpeakers = activeSpeakers.filter(
+          (src) => !this.isCsrcLocallyMuted(src.source),
+        );
+        pool = unmutedSpeakers.length > 0 ? unmutedSpeakers : activeSpeakers;
+      }
+    }
+
+    let dominant: { timestamp: number; source: number; audioLevel?: number } | null = null;
+    for (const src of pool) {
       if (!dominant) {
         dominant = src;
         continue;
@@ -504,7 +542,7 @@ export class AudioEngine {
         dominant = src;
       }
     }
-    return dominant;
+    return { dominant, maxTimestamp };
   }
 
   private measureAnalyserLevel(node: ManagedTrackNode): number {

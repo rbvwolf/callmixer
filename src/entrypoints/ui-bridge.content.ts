@@ -1,5 +1,6 @@
 import type { MeetingAdapter } from '../adapters/base-adapter';
 import { GoogleMeetAdapter } from '../adapters/google-meet';
+import { MsTeamsAdapter } from '../adapters/ms-teams';
 import { createIsolatedBridge } from '../core/bridge';
 import { MixerController } from '../core/mixer-controller';
 import { ParticipantStorage } from '../core/storage';
@@ -13,7 +14,10 @@ const MATCHES = [
 ];
 
 function selectAdapter(hostname: string): MeetingAdapter | null {
-  const candidates: MeetingAdapter[] = [new GoogleMeetAdapter()];
+  const candidates: MeetingAdapter[] = [
+    new GoogleMeetAdapter(),
+    new MsTeamsAdapter(),
+  ];
   return candidates.find((adapter) => adapter.matches(hostname)) ?? null;
 }
 
