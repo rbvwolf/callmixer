@@ -51,7 +51,7 @@ class FakeText extends FakeNode {
   }
 }
 
-function matchesSimpleSelector(el: FakeElement, selector: string): boolean {
+function matchesCompoundSelector(el: FakeElement, selector: string): boolean {
   const s = selector.trim();
   if (!s) return false;
 
@@ -65,20 +65,48 @@ function matchesSimpleSelector(el: FakeElement, selector: string): boolean {
     rest = bracketIdx === -1 ? '' : rest.slice(bracketIdx);
   }
 
-  const attrPattern = /\[([^\]=]+)(?:="([^"]*)")?\]/g;
+  const attrPattern = /\[([^\]=^]+)(\^=|=)?(?:"([^"]*)")?\]/g;
   let match = attrPattern.exec(rest);
   if (!match && rest.length > 0) {
     return false;
   }
   while (match) {
     const attrName = match[1];
-    const expectedVal = match[2];
+    const op = match[2];
+    const expectedVal = match[3];
     if (!attrName) return false;
     if (!el.hasAttribute(attrName)) return false;
-    if (expectedVal !== undefined && el.getAttribute(attrName) !== expectedVal) {
-      return false;
+    if (expectedVal !== undefined) {
+      const actual = el.getAttribute(attrName) ?? '';
+      if (op === '^=') {
+        if (!actual.startsWith(expectedVal)) return false;
+      } else if (actual !== expectedVal) {
+        return false;
+      }
     }
     match = attrPattern.exec(rest);
+  }
+
+  return true;
+}
+
+function matchesSimpleSelector(el: FakeElement, selector: string): boolean {
+  const parts = selector.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return false;
+
+  const targetPart = parts[parts.length - 1]!;
+  if (!matchesCompoundSelector(el, targetPart)) {
+    return false;
+  }
+
+  let ancestor = el.parentElement;
+  for (let i = parts.length - 2; i >= 0; i -= 1) {
+    const needed = parts[i]!;
+    while (ancestor && !matchesCompoundSelector(ancestor, needed)) {
+      ancestor = ancestor.parentElement;
+    }
+    if (!ancestor) return false;
+    ancestor = ancestor.parentElement;
   }
 
   return true;
@@ -776,6 +804,138 @@ describe('MsTeamsAdapter', () => {
     expect(
       adapter.getParticipants().find((p) => p.participantId === 'mri-outline')?.isSpeaking,
     ).toBe(false);
+
+    adapter.stop();
+  });
+
+  it('resolves remote tiles inside only-videos-wrapper role=menu -> role=menuitem and skips avatar initials', () => {
+    const doc = new FakeDocument();
+
+    const wrapper = doc.createElement('div', {
+      role: 'menu',
+      'data-tid': 'only-videos-wrapper',
+    });
+    const tile = doc.createElement('div', {
+      role: 'menuitem',
+    });
+    const avatar = doc.createElement('div', {
+      'data-tid': 'participant-avatar',
+    });
+    const initials = doc.createElement('span');
+    initials.appendChild(doc.createTextNode('JD'));
+    avatar.appendChild(initials);
+    tile.appendChild(avatar);
+
+    const nameSpan = doc.createElement('span');
+    nameSpan.appendChild(doc.createTextNode('Jane Doe'));
+    tile.appendChild(nameSpan);
+
+    wrapper.appendChild(tile);
+    doc.body.appendChild(wrapper);
+
+    const adapter = makeAdapter(doc);
+    adapter.start({ onParticipantsChange: () => undefined });
+
+    const participants = adapter.getParticipants();
+    expect(participants).toHaveLength(1);
+    expect(participants[0]?.displayName).toBe('Jane Doe');
+    expect(participants[0]?.storageKey).toBe('name:jane doe');
+
+    const hit = adapter.resolveParticipantFromTarget(nameSpan);
+    expect(hit?.element).toBe(tile);
+    expect(hit?.displayName).toBe('Jane Doe');
+
+    adapter.stop();
+  });
+
+  it('deduplicates nested video-item-container inside role=menuitem and uses slug only when no visible span exists', () => {
+    const doc = new FakeDocument();
+
+    const wrapper = doc.createElement('div', {
+      role: 'menu',
+      'data-tid': 'only-videos-wrapper',
+    });
+
+    // Tile with slug only (no visible span)
+    const slugTile = doc.createElement('div', { role: 'menuitem' });
+    const slugInner = doc.createElement('div', {
+      'data-tid': 'video-item-container-alice',
+    });
+    const videoEl = doc.createElement('video');
+    slugInner.appendChild(videoEl);
+    slugTile.appendChild(slugInner);
+    wrapper.appendChild(slugTile);
+
+    // Tile with both slug and visible span
+    const namedTile = doc.createElement('div', { role: 'menuitem' });
+    const namedInner = doc.createElement('div', {
+      'data-tid': 'video-item-container-bob',
+    });
+    const namedSpan = doc.createElement('span');
+    namedSpan.appendChild(doc.createTextNode('Bob Marley'));
+    namedInner.appendChild(namedSpan);
+    namedTile.appendChild(namedInner);
+    wrapper.appendChild(namedTile);
+
+    doc.body.appendChild(wrapper);
+
+    const adapter = makeAdapter(doc);
+    adapter.start({ onParticipantsChange: () => undefined });
+
+    const participants = adapter.getParticipants();
+    expect(participants).toHaveLength(2);
+    expect(participants.some((p) => p.displayName === 'alice')).toBe(true);
+    expect(participants.some((p) => p.displayName === 'Bob Marley')).toBe(true);
+
+    const videoHit = adapter.resolveParticipantFromTarget(videoEl);
+    expect(videoHit?.element).toBe(slugTile);
+    expect(videoHit?.displayName).toBe('alice');
+
+    adapter.stop();
+  });
+
+  it('ignores non-participant menuitem elements inside stage-layout and excludes app-layout-area--preview as self', () => {
+    const doc = new FakeDocument();
+
+    const stage = doc.createElement('div', {
+      'data-tid': 'stage-layout',
+    });
+    const actionItem = doc.createElement('div', {
+      role: 'menuitem',
+      'aria-label': 'More actions',
+    });
+    const actionText = doc.createElement('span');
+    actionText.appendChild(doc.createTextNode('More actions'));
+    actionItem.appendChild(actionText);
+    stage.appendChild(actionItem);
+
+    const previewSelf = doc.createElement('div', {
+      'data-tid': 'app-layout-area--preview',
+    });
+    const previewTile = doc.createElement('div', {
+      role: 'menuitem',
+    });
+    const previewVideo = doc.createElement('video');
+    const previewName = doc.createElement('span');
+    previewName.appendChild(doc.createTextNode('Kaan'));
+    previewTile.appendChild(previewVideo);
+    previewTile.appendChild(previewName);
+    previewSelf.appendChild(previewTile);
+    stage.appendChild(previewSelf);
+
+    doc.body.appendChild(stage);
+
+    const adapter = makeAdapter(doc);
+    adapter.start({ onParticipantsChange: () => undefined });
+
+    const participants = adapter.getParticipants();
+    expect(participants.every((p) => p.isSelf)).toBe(true);
+    expect(participants.some((p) => p.displayName === 'More actions')).toBe(false);
+
+    expect(adapter.resolveParticipantFromTarget(actionItem)).toBeNull();
+    expect(adapter.resolveParticipantFromTarget(actionText)).toBeNull();
+    expect(adapter.resolveParticipantFromTarget(previewTile)).toBeNull();
+    expect(adapter.resolveParticipantFromTarget(previewVideo)).toBeNull();
 
     adapter.stop();
   });

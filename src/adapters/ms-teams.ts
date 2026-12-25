@@ -12,23 +12,48 @@ const TEAMS_HOSTS = new Set([
   'teams.live.com',
 ]);
 
-const PARTICIPANT_CONTAINER_SELECTOR = [
+const EXPLICIT_PARTICIPANT_CONTAINER_SELECTOR = [
   '[data-cid="calling-participant-stream"]',
   '[data-tid="myself-video"]',
   '[data-cid="roster-participant"]',
   '[data-tid="roster-participant"]',
+  '[data-tid^="video-item-container-"]',
+].join(', ');
+
+const STAGE_TILE_CONTAINER_SELECTOR = [
+  '[data-tid="only-videos-wrapper"] [role="menuitem"]',
+  '[data-tid="stage-layout"] [role="menuitem"]',
+  '[data-tid="MixedStage-wrapper"] [role="menuitem"]',
+  '[data-tid="modern-stage-wrapper"] [role="menuitem"]',
+].join(', ');
+
+const PARTICIPANT_CONTAINER_SELECTOR = [
+  EXPLICIT_PARTICIPANT_CONTAINER_SELECTOR,
+  STAGE_TILE_CONTAINER_SELECTOR,
+].join(', ');
+
+const STAGE_TILE_MARKER_SELECTOR = [
+  '[data-tid="participant-avatar"]',
+  '[data-tid="calling-screen-avatar"]',
+  '[data-tid="voice-level-stream-outline"]',
+  '[data-tid="participant-speaker"]',
+  '[data-tid^="video-item-container-"]',
+  '[data-person-mri]',
+  'video',
 ].join(', ');
 
 const SELF_CONTAINER_SELECTOR = [
   '[data-tid="myself-video"]',
   '[data-cid="calling-self-video"]',
+  '[data-tid="app-layout-area--preview"]',
   '[data-is-self="true"]',
   '[data-local-participant="true"]',
 ].join(', ');
 
 const AVATAR_MRI_SELECTOR =
   '[data-tid="calling-screen-avatar"][data-person-mri], [data-person-mri]';
-const AVATAR_SELECTOR = '[data-tid="calling-screen-avatar"]';
+const AVATAR_SELECTOR =
+  '[data-tid="calling-screen-avatar"], [data-tid="participant-avatar"]';
 const SPEAKING_NODE_SELECTOR =
   '[data-tid="participant-speaker"], [data-tid="voice-level-stream-outline"]';
 const EXPLICIT_SPEAKING_SELECTOR = [
@@ -102,7 +127,7 @@ const INTERACTIVE_OR_MEDIA_SKIP_SELECTOR =
   'button, [role="button"], [role="menu"], [role="menuitemcheckbox"], [role="menuitemradio"], video, img, svg';
 
 const TEXT_SKIP_ANCESTOR_SELECTOR =
-  'button, [role="button"], [role="menu"], [role="menuitemcheckbox"], [role="menuitemradio"], svg, script, style, [aria-hidden="true"], [data-tid="calling-screen-avatar"]';
+  'button, [role="button"], [role="menu"], [role="menuitemcheckbox"], [role="menuitemradio"], svg, script, style, [aria-hidden="true"], [data-tid="calling-screen-avatar"], [data-tid="participant-avatar"]';
 
 const GENERIC_IDS = new Set([
   'myself-video',
@@ -242,7 +267,10 @@ function extractDisplayName(container: HTMLElement, doc: Document): string {
     let current = walker.nextNode();
     while (current) {
       const parentEl = (current as Text).parentElement;
-      if (parentEl && !parentEl.closest(TEXT_SKIP_ANCESTOR_SELECTOR)) {
+      if (
+        parentEl &&
+        !hasSkipAncestorInside(parentEl, container, TEXT_SKIP_ANCESTOR_SELECTOR)
+      ) {
         const text = cleanCandidateName(current.textContent);
         if (text) return text;
       }
@@ -255,7 +283,35 @@ function extractDisplayName(container: HTMLElement, doc: Document): string {
     cleanCandidateName(container.getAttribute('title'));
   if (containerLabel) return containerLabel;
 
+  const videoSlugName = extractVideoContainerName(container);
+  if (videoSlugName) return videoSlugName;
+
   return FALLBACK_DISPLAY_NAME;
+}
+
+function hasSkipAncestorInside(
+  el: Element,
+  container: HTMLElement,
+  selector: string,
+): boolean {
+  let current: Element | null = el;
+  while (current && current !== container) {
+    if (current.matches(selector)) return true;
+    current = current.parentElement;
+  }
+  return false;
+}
+
+function extractVideoContainerName(container: HTMLElement): string | null {
+  const directTid = container.getAttribute('data-tid');
+  const tid = directTid?.startsWith('video-item-container-')
+    ? directTid
+    : (container
+        .querySelector('[data-tid^="video-item-container-"]')
+        ?.getAttribute('data-tid') ?? null);
+  if (!tid) return null;
+  const raw = tid.slice('video-item-container-'.length).replace(/[-_]+/g, ' ');
+  return cleanCandidateName(raw);
 }
 
 function extractPersonMri(container: HTMLElement): string | null {
@@ -427,21 +483,29 @@ function detectSpeakingSignals(container: HTMLElement): {
   return { explicitSpeaking, hasExplicitSpeakingState, hasVisibleSpeakerNode };
 }
 
-function findOuterParticipantContainer(element: HTMLElement): HTMLElement | null {
-  let current = element.closest(PARTICIPANT_CONTAINER_SELECTOR) as HTMLElement | null;
-  if (!current) return null;
+function isValidParticipantContainer(element: HTMLElement): boolean {
+  if (element.matches(EXPLICIT_PARTICIPANT_CONTAINER_SELECTOR)) {
+    return true;
+  }
+  return Boolean(element.querySelector(STAGE_TILE_MARKER_SELECTOR));
+}
 
-  let ancestor = current.parentElement?.closest(
-    PARTICIPANT_CONTAINER_SELECTOR,
-  ) as HTMLElement | null;
-  while (ancestor) {
-    current = ancestor;
-    ancestor = current.parentElement?.closest(
+function findOuterParticipantContainer(element: HTMLElement): HTMLElement | null {
+  let cursor: HTMLElement | null = element;
+  let outer: HTMLElement | null = null;
+
+  while (cursor) {
+    const match = cursor.closest(
       PARTICIPANT_CONTAINER_SELECTOR,
     ) as HTMLElement | null;
+    if (!match) break;
+    if (isValidParticipantContainer(match)) {
+      outer = match;
+    }
+    cursor = match.parentElement;
   }
 
-  return current;
+  return outer;
 }
 
 function snapshotsEqual(
@@ -642,7 +706,11 @@ export class MsTeamsAdapter implements MeetingAdapter {
           !hasExplicitSpeakingStateAttr(container) &&
           (attr === 'style' || attr === 'class') &&
           !targetEl.matches(INTERACTIVE_OR_MEDIA_SKIP_SELECTOR) &&
-          !targetEl.closest(INTERACTIVE_OR_MEDIA_SKIP_SELECTOR)
+          !hasSkipAncestorInside(
+            targetEl,
+            container,
+            INTERACTIVE_OR_MEDIA_SKIP_SELECTOR,
+          )
         ) {
           this.recordStyleBurst(container, timestamp);
         }
@@ -751,9 +819,13 @@ export class MsTeamsAdapter implements MeetingAdapter {
     for (const node of nodes) {
       const container = node as HTMLElement;
       if (container.closest(CALLMIXER_ROOT_SELECTOR)) continue;
+      if (!isValidParticipantContainer(container)) continue;
 
       // Skip inner matches when an outer participant stream container owns them.
-      if (container.parentElement?.closest(PARTICIPANT_CONTAINER_SELECTOR)) {
+      if (
+        container.parentElement &&
+        findOuterParticipantContainer(container.parentElement)
+      ) {
         continue;
       }
 
