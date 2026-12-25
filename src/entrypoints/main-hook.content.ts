@@ -14,6 +14,7 @@ import {
 } from '../core/types';
 
 const INSTALL_GUARD_KEY = '__CALLMIXER_MAIN_HOOK_V1__';
+const IS_DEV = import.meta.env.DEV;
 
 type TrackProcessorCtor = new (init: { track: MediaStreamTrack }) => unknown;
 
@@ -114,15 +115,19 @@ export default defineContentScript({
     const virtualVolumeState = new WeakMap<HTMLMediaElement, number>();
     const trackedHostAudioSources = new Set<TrackedHostAudioSource>();
     const suppressedHostAudioNodes = new WeakSet<AudioNode>();
-    const trackedPeers = new Set<{
-      pcId: string;
-      pc: RTCPeerConnection;
-      encodedInsertableStreams: boolean;
-      configKeys: string[];
-    }>();
-    const sinkIdElements = new Map<HTMLMediaElement, () => MediaProvider | null>();
-    const workletNodeNames = new Set<string>();
-    const workletNameByNode = new WeakMap<AudioNode, string>();
+    const trackedPeers = IS_DEV
+      ? new Set<{
+          pcId: string;
+          pc: RTCPeerConnection;
+          encodedInsertableStreams: boolean;
+          configKeys: string[];
+        }>()
+      : null;
+    const sinkIdElements = IS_DEV
+      ? new Map<HTMLMediaElement, () => MediaProvider | null>()
+      : null;
+    const workletNodeNames = IS_DEV ? new Set<string>() : null;
+    const workletNameByNode = IS_DEV ? new WeakMap<AudioNode, string>() : null;
     const trackedNetEqNodes = new Map<AudioNode, TrackedNetEqNode>();
     const workletChainsBySlotId = new Map<
       string,
@@ -137,22 +142,24 @@ export default defineContentScript({
     let netEqNodeCounter = 0;
     let workletPollTimer: ReturnType<typeof setInterval> | null = null;
 
-    const hookStats = {
-      srcObjectHits: 0,
-      srcObjectManagedHits: 0,
-      streamCloneHits: 0,
-      createMediaStreamSourceHits: 0,
-      createMediaElementSourceHits: 0,
-      mediaStreamAudioSourceNodeHits: 0,
-      trackProcessorHits: 0,
-      workletAddModuleHits: 0,
-      workletNodeHits: 0,
-      netEqConnectSplices: 0,
-      sinkIdChanges: 0,
-      ctxSinkIdChanges: 0,
-      encodedStreamsHits: 0,
-      pcCreated: 0,
-    };
+    const hookStats = IS_DEV
+      ? {
+          srcObjectHits: 0,
+          srcObjectManagedHits: 0,
+          streamCloneHits: 0,
+          createMediaStreamSourceHits: 0,
+          createMediaElementSourceHits: 0,
+          mediaStreamAudioSourceNodeHits: 0,
+          trackProcessorHits: 0,
+          workletAddModuleHits: 0,
+          workletNodeHits: 0,
+          netEqConnectSplices: 0,
+          sinkIdChanges: 0,
+          ctxSinkIdChanges: 0,
+          encodedStreamsHits: 0,
+          pcCreated: 0,
+        }
+      : null;
 
     let silentTrackContext: AudioContext | null = null;
     let silentAudioTrack: MediaStreamTrack | null = null;
@@ -562,11 +569,11 @@ export default defineContentScript({
             if (internalKeepAliveElements.has(el)) return;
 
             if (isMediaStreamLike(value)) {
-              hookStats.srcObjectHits += 1;
+              if (IS_DEV && hookStats) hookStats.srcObjectHits += 1;
               const access = makeAccess(el);
               trackedHostElements.set(el, access);
               if (engine.getStatus() === 'running' && streamHasManagedAudio(value)) {
-                hookStats.srcObjectManagedHits += 1;
+                if (IS_DEV && hookStats) hookStats.srcObjectManagedHits += 1;
                 if (!virtualMutedState.has(el)) {
                   virtualMutedState.set(el, access.getMuted());
                 }
@@ -668,11 +675,15 @@ export default defineContentScript({
           sinkId: string,
         ): Promise<void> {
           if (!internalKeepAliveElements.has(this) && typeof sinkId === 'string') {
-            hookStats.sinkIdChanges += 1;
-            sinkIdElements.set(
-              this,
-              () => (nativeSrcObjectDescriptor?.get?.call(this) as MediaProvider | null) ?? null,
-            );
+            if (IS_DEV && hookStats && sinkIdElements) {
+              hookStats.sinkIdChanges += 1;
+              sinkIdElements.set(
+                this,
+                () =>
+                  (nativeSrcObjectDescriptor?.get?.call(this) as MediaProvider | null) ??
+                  null,
+              );
+            }
             engine.setSinkId(sinkId);
           }
           return nativeSetSinkId.call(this, sinkId);
@@ -738,7 +749,7 @@ export default defineContentScript({
         StreamProto.clone = function clone(this: MediaStream): MediaStream {
           const cloned = nativeCloneStream.call(this);
           if (streamHasManagedAudio(this)) {
-            hookStats.streamCloneHits += 1;
+            if (IS_DEV && hookStats) hookStats.streamCloneHits += 1;
             for (const track of cloned.getAudioTracks()) {
               aliasedManagedTrackIds.add(track.id);
             }
@@ -763,20 +774,22 @@ export default defineContentScript({
             const inputIndex = typeof args[2] === 'number' ? args[2] : undefined;
             const rawConnect = nativeConnect as (...a: unknown[]) => AudioNode | void;
             const chain = getOrCreateWorkletChain(netEqEntry, outputIndex, rawConnect);
-            const destWorkletName =
-              first && typeof first === 'object'
-                ? workletNameByNode.get(first as AudioNode)
-                : undefined;
-            const destLabel = destWorkletName
-              ? `AudioWorkletNode(${destWorkletName})`
-              : first && typeof first === 'object' && 'constructor' in first
-                ? String(
-                    (first as { constructor?: { name?: string } }).constructor?.name ??
-                      'object',
-                  )
-                : typeof first;
-            chain.destinations.push(destLabel);
-            hookStats.netEqConnectSplices += 1;
+            if (IS_DEV && hookStats && workletNameByNode) {
+              const destWorkletName =
+                first && typeof first === 'object'
+                  ? workletNameByNode.get(first as AudioNode)
+                  : undefined;
+              const destLabel = destWorkletName
+                ? `AudioWorkletNode(${destWorkletName})`
+                : first && typeof first === 'object' && 'constructor' in first
+                  ? String(
+                      (first as { constructor?: { name?: string } }).constructor?.name ??
+                        'object',
+                    )
+                  : typeof first;
+              chain.destinations.push(destLabel);
+              hookStats.netEqConnectSplices += 1;
+            }
 
             if (first instanceof TargetAudioNode) {
               if (inputIndex !== undefined) {
@@ -849,7 +862,7 @@ export default defineContentScript({
           mediaStream: MediaStream,
         ): MediaStreamAudioSourceNode {
           if (!internalAudioContexts.has(this)) {
-            hookStats.createMediaStreamSourceHits += 1;
+            if (IS_DEV && hookStats) hookStats.createMediaStreamSourceHits += 1;
             if (streamHasManagedAudio(mediaStream)) {
               return nativeCreateMediaStreamSource.call(
                 this,
@@ -874,7 +887,7 @@ export default defineContentScript({
         ): MediaElementAudioSourceNode {
           const node = nativeCreateMediaElementSource.call(this, mediaElement);
           if (!internalAudioContexts.has(this)) {
-            hookStats.createMediaElementSourceHits += 1;
+            if (IS_DEV && hookStats) hookStats.createMediaElementSourceHits += 1;
             const src =
               (nativeSrcObjectDescriptor?.get?.call(mediaElement) as MediaProvider | null) ??
               null;
@@ -900,7 +913,7 @@ export default defineContentScript({
                 options &&
                 isMediaStreamLike(options.mediaStream)
               ) {
-                hookStats.mediaStreamAudioSourceNodeHits += 1;
+                if (IS_DEV && hookStats) hookStats.mediaStreamAudioSourceNodeHits += 1;
                 if (streamHasManagedAudio(options.mediaStream)) {
                   const silentOptions: MediaStreamAudioSourceOptions = {
                     ...options,
@@ -927,7 +940,7 @@ export default defineContentScript({
         extWin.MediaStreamTrackProcessor = new Proxy(NativeTrackProcessor, {
           construct(target, args) {
             const options = args[0] as { track?: MediaStreamTrack } | undefined;
-            hookStats.trackProcessorHits += 1;
+            if (IS_DEV && hookStats) hookStats.trackProcessorHits += 1;
             if (
               options?.track &&
               options.track.kind === 'audio' &&
@@ -947,46 +960,50 @@ export default defineContentScript({
         });
       }
 
-      const WorkletProto = extWin.AudioWorklet?.prototype;
-      const nativeAddModule = WorkletProto?.addModule;
-      if (WorkletProto && typeof nativeAddModule === 'function') {
-        WorkletProto.addModule = function addModule(
-          this: AudioWorklet,
-          moduleURL: string | URL,
-          options?: WorkletOptions,
-        ): Promise<void> {
-          hookStats.workletAddModuleHits += 1;
-          return nativeAddModule.call(this, moduleURL, options);
-        };
-      }
+      if (IS_DEV && hookStats) {
+        const WorkletProto = extWin.AudioWorklet?.prototype;
+        const nativeAddModule = WorkletProto?.addModule;
+        if (WorkletProto && typeof nativeAddModule === 'function') {
+          WorkletProto.addModule = function addModule(
+            this: AudioWorklet,
+            moduleURL: string | URL,
+            options?: WorkletOptions,
+          ): Promise<void> {
+            hookStats.workletAddModuleHits += 1;
+            return nativeAddModule.call(this, moduleURL, options);
+          };
+        }
 
-      const AudioCtxWithSink = AudioCtxProto as
-        | (AudioContext & { setSinkId?: (sinkId: string) => Promise<void> })
-        | undefined;
-      const nativeCtxSetSinkId = AudioCtxWithSink?.setSinkId;
-      if (AudioCtxWithSink && typeof nativeCtxSetSinkId === 'function') {
-        AudioCtxWithSink.setSinkId = function setSinkId(
-          this: AudioContext,
-          sinkId: string,
-        ): Promise<void> {
-          if (!internalAudioContexts.has(this)) {
-            hookStats.ctxSinkIdChanges += 1;
-          }
-          return nativeCtxSetSinkId.call(this, sinkId);
-        };
+        const AudioCtxWithSink = AudioCtxProto as
+          | (AudioContext & { setSinkId?: (sinkId: string) => Promise<void> })
+          | undefined;
+        const nativeCtxSetSinkId = AudioCtxWithSink?.setSinkId;
+        if (AudioCtxWithSink && typeof nativeCtxSetSinkId === 'function') {
+          AudioCtxWithSink.setSinkId = function setSinkId(
+            this: AudioContext,
+            sinkId: string,
+          ): Promise<void> {
+            if (!internalAudioContexts.has(this)) {
+              hookStats.ctxSinkIdChanges += 1;
+            }
+            return nativeCtxSetSinkId.call(this, sinkId);
+          };
+        }
       }
 
       const NativeWorkletNode = extWin.AudioWorkletNode;
       if (typeof NativeWorkletNode === 'function') {
         extWin.AudioWorkletNode = new Proxy(NativeWorkletNode, {
           construct(target, args) {
-            hookStats.workletNodeHits += 1;
+            if (IS_DEV && hookStats) hookStats.workletNodeHits += 1;
             const context = args[0] as AudioContext | undefined;
             const name = args[1];
             const node = Reflect.construct(target, args, target) as AudioWorkletNode;
             if (typeof name === 'string') {
-              workletNodeNames.add(name);
-              workletNameByNode.set(node, name);
+              if (IS_DEV && workletNodeNames && workletNameByNode) {
+                workletNodeNames.add(name);
+                workletNameByNode.set(node, name);
+              }
               if (
                 (!context || !internalAudioContexts.has(context)) &&
                 isRemoteAudioWorkletName(name)
@@ -1005,17 +1022,19 @@ export default defineContentScript({
         });
       }
 
-      const ReceiverProto = extWin.RTCRtpReceiver?.prototype as
-        | (RTCRtpReceiver & { createEncodedStreams?: () => unknown })
-        | undefined;
-      const nativeCreateEncodedStreams = ReceiverProto?.createEncodedStreams;
-      if (ReceiverProto && typeof nativeCreateEncodedStreams === 'function') {
-        ReceiverProto.createEncodedStreams = function createEncodedStreams(
-          this: RTCRtpReceiver,
-        ): unknown {
-          hookStats.encodedStreamsHits += 1;
-          return nativeCreateEncodedStreams.call(this);
-        };
+      if (IS_DEV && hookStats) {
+        const ReceiverProto = extWin.RTCRtpReceiver?.prototype as
+          | (RTCRtpReceiver & { createEncodedStreams?: () => unknown })
+          | undefined;
+        const nativeCreateEncodedStreams = ReceiverProto?.createEncodedStreams;
+        if (ReceiverProto && typeof nativeCreateEncodedStreams === 'function') {
+          ReceiverProto.createEncodedStreams = function createEncodedStreams(
+            this: RTCRtpReceiver,
+          ): unknown {
+            hookStats.encodedStreamsHits += 1;
+            return nativeCreateEncodedStreams.call(this);
+          };
+        }
       }
 
       const NativeRTCPeerConnection = extWin.RTCPeerConnection;
@@ -1024,17 +1043,29 @@ export default defineContentScript({
           constructor(configuration?: RTCConfiguration) {
             super(configuration);
             pcCounter += 1;
-            hookStats.pcCreated = pcCounter;
             const pcId = `pc_${pcCounter}`;
-            const encodedInsertableStreams = Boolean(
-              (configuration as Record<string, unknown> | undefined)
-                ?.encodedInsertableStreams,
-            );
-            const configKeys = Object.keys(
-              (configuration as Record<string, unknown> | undefined) ?? {},
-            );
-            const peerEntry = { pcId, pc: this, encodedInsertableStreams, configKeys };
-            trackedPeers.add(peerEntry);
+            if (IS_DEV && hookStats && trackedPeers) {
+              hookStats.pcCreated = pcCounter;
+              const encodedInsertableStreams = Boolean(
+                (configuration as Record<string, unknown> | undefined)
+                  ?.encodedInsertableStreams,
+              );
+              const configKeys = Object.keys(
+                (configuration as Record<string, unknown> | undefined) ?? {},
+              );
+              const peerEntry = {
+                pcId,
+                pc: this,
+                encodedInsertableStreams,
+                configKeys,
+              };
+              trackedPeers.add(peerEntry);
+              this.addEventListener('connectionstatechange', () => {
+                if (this.connectionState === 'closed') {
+                  trackedPeers.delete(peerEntry);
+                }
+              });
+            }
 
             this.addEventListener('track', (event: RTCTrackEvent) => {
               if (event.track.kind !== 'audio') return;
@@ -1053,12 +1084,6 @@ export default defineContentScript({
 
             this.addEventListener('signalingstatechange', () => {
               syncPeerReceivers(this, pcId);
-            });
-
-            this.addEventListener('connectionstatechange', () => {
-              if (this.connectionState === 'closed') {
-                trackedPeers.delete(peerEntry);
-              }
             });
           }
         }
@@ -1133,119 +1158,121 @@ export default defineContentScript({
 
     installHooksOnWindow(window);
 
-    globalWin.__callmixerDiag = () => ({
-      ...engine.getDiagnostics(),
-      trackedHostElements: trackedHostElements.size,
-      trackedHostAudioSources: trackedHostAudioSources.size,
-      aliasedTracks: aliasedManagedTrackIds.size,
-      workletNodeNames: Array.from(workletNodeNames),
-      hookStats: { ...hookStats },
-    });
-
-    globalWin.__callmixerDeepDiag = async () => {
-      const peers = await Promise.all(
-        Array.from(trackedPeers).map(
-          async ({ pcId, pc, encodedInsertableStreams, configKeys }) => {
-          const inboundAudioStats: Array<Record<string, unknown>> = [];
-          try {
-            const stats = await pc.getStats();
-            stats.forEach((report: Record<string, unknown>) => {
-              if (report.type === 'inbound-rtp' && report.kind === 'audio') {
-                inboundAudioStats.push({
-                  mid: report.mid ?? null,
-                  ssrc: report.ssrc ?? null,
-                  packetsReceived: report.packetsReceived ?? 0,
-                  bytesReceived: report.bytesReceived ?? 0,
-                  audioLevel: report.audioLevel ?? null,
-                  totalAudioEnergy: report.totalAudioEnergy ?? null,
-                  trackIdentifier: report.trackIdentifier ?? null,
-                });
-              }
-            });
-          } catch {
-            // Ignore stats errors on closed connections.
-          }
-
-          return {
-            pcId,
-            connectionState: pc.connectionState,
-            iceConnectionState: pc.iceConnectionState,
-            signalingState: pc.signalingState,
-            encodedInsertableStreams,
-            configKeys,
-            audioReceivers: pc
-              .getReceivers()
-              .filter((r) => r.track?.kind === 'audio')
-              .map((r) => ({
-                trackId: r.track.id.slice(0, 12),
-                muted: r.track.muted,
-                enabled: r.track.enabled,
-                readyState: r.track.readyState,
-                hasTransform: Boolean(
-                  (r as RTCRtpReceiver & { transform?: unknown }).transform,
-                ),
-                csrcCount: r.getContributingSources?.().length ?? 0,
-                ssrcCount: r.getSynchronizationSources?.().length ?? 0,
-                ssrcSample: r.getSynchronizationSources?.().slice(0, 2) ?? [],
-              })),
-            inboundAudioStats,
-          };
-        }),
-      );
-
-      const hostAudioSources = Array.from(trackedHostAudioSources).map((entry) => ({
-        streamId: entry.stream.id,
-        tracks: entry.stream.getAudioTracks().map((t) => ({
-          id: t.id.slice(0, 12),
-          muted: t.muted,
-          enabled: t.enabled,
-          readyState: t.readyState,
-          managed: isManagedTrackId(t.id),
-        })),
-      }));
-
-      const sinkElements = Array.from(sinkIdElements.entries()).map(([el, getSrc]) => {
-        const srcObj = getSrc();
-        return {
-          tag: el.tagName,
-          isConnected: el.isConnected,
-          paused: el.paused,
-          muted: el.muted,
-          volume: el.volume,
-          hasSrc: Boolean(el.currentSrc || el.src),
-          hasSrcObject: Boolean(srcObj),
-          streamId: isMediaStreamLike(srcObj) ? srcObj.id : null,
-          trackCount: isMediaStreamLike(srcObj) ? srcObj.getAudioTracks().length : 0,
-        };
+    if (IS_DEV && hookStats && workletNodeNames && trackedPeers && sinkIdElements) {
+      globalWin.__callmixerDiag = () => ({
+        ...engine.getDiagnostics(),
+        trackedHostElements: trackedHostElements.size,
+        trackedHostAudioSources: trackedHostAudioSources.size,
+        aliasedTracks: aliasedManagedTrackIds.size,
+        workletNodeNames: Array.from(workletNodeNames),
+        hookStats: { ...hookStats },
       });
 
-      const netEqNodes = Array.from(trackedNetEqNodes.values()).map((entry) => ({
-        nodeId: entry.nodeId,
-        name: entry.name,
-        numberOfInputs: entry.node.numberOfInputs,
-        numberOfOutputs: entry.node.numberOfOutputs,
-        channelCount: entry.node.channelCount,
-        ctxState: entry.node.context.state,
-        splicedOutputs: Array.from(entry.chains.values()).map((chain) => ({
-          slotId: chain.slotId,
-          csrc: chain.csrc,
-          outputIndex: chain.outputIndex,
-          uiGain: chain.uiGain,
-          gainParam: Number(chain.gain.gain.value.toFixed(3)),
-          muted: chain.muted,
-          rms: Number(measureWorkletRms(chain).toFixed(4)),
-          destinations: [...chain.destinations],
-        })),
-      }));
+      globalWin.__callmixerDeepDiag = async () => {
+        const peers = await Promise.all(
+          Array.from(trackedPeers).map(
+            async ({ pcId, pc, encodedInsertableStreams, configKeys }) => {
+            const inboundAudioStats: Array<Record<string, unknown>> = [];
+            try {
+              const stats = await pc.getStats();
+              stats.forEach((report: Record<string, unknown>) => {
+                if (report.type === 'inbound-rtp' && report.kind === 'audio') {
+                  inboundAudioStats.push({
+                    mid: report.mid ?? null,
+                    ssrc: report.ssrc ?? null,
+                    packetsReceived: report.packetsReceived ?? 0,
+                    bytesReceived: report.bytesReceived ?? 0,
+                    audioLevel: report.audioLevel ?? null,
+                    totalAudioEnergy: report.totalAudioEnergy ?? null,
+                    trackIdentifier: report.trackIdentifier ?? null,
+                  });
+                }
+              });
+            } catch {
+              // Ignore stats errors on closed connections.
+            }
 
-      return {
-        diag: (globalWin.__callmixerDiag as () => unknown)(),
-        peers,
-        hostAudioSources,
-        sinkIdElements: sinkElements,
-        netEqNodes,
+            return {
+              pcId,
+              connectionState: pc.connectionState,
+              iceConnectionState: pc.iceConnectionState,
+              signalingState: pc.signalingState,
+              encodedInsertableStreams,
+              configKeys,
+              audioReceivers: pc
+                .getReceivers()
+                .filter((r) => r.track?.kind === 'audio')
+                .map((r) => ({
+                  trackId: r.track.id.slice(0, 12),
+                  muted: r.track.muted,
+                  enabled: r.track.enabled,
+                  readyState: r.track.readyState,
+                  hasTransform: Boolean(
+                    (r as RTCRtpReceiver & { transform?: unknown }).transform,
+                  ),
+                  csrcCount: r.getContributingSources?.().length ?? 0,
+                  ssrcCount: r.getSynchronizationSources?.().length ?? 0,
+                  ssrcSample: r.getSynchronizationSources?.().slice(0, 2) ?? [],
+                })),
+              inboundAudioStats,
+            };
+          }),
+        );
+
+        const hostAudioSources = Array.from(trackedHostAudioSources).map((entry) => ({
+          streamId: entry.stream.id,
+          tracks: entry.stream.getAudioTracks().map((t) => ({
+            id: t.id.slice(0, 12),
+            muted: t.muted,
+            enabled: t.enabled,
+            readyState: t.readyState,
+            managed: isManagedTrackId(t.id),
+          })),
+        }));
+
+        const sinkElements = Array.from(sinkIdElements.entries()).map(([el, getSrc]) => {
+          const srcObj = getSrc();
+          return {
+            tag: el.tagName,
+            isConnected: el.isConnected,
+            paused: el.paused,
+            muted: el.muted,
+            volume: el.volume,
+            hasSrc: Boolean(el.currentSrc || el.src),
+            hasSrcObject: Boolean(srcObj),
+            streamId: isMediaStreamLike(srcObj) ? srcObj.id : null,
+            trackCount: isMediaStreamLike(srcObj) ? srcObj.getAudioTracks().length : 0,
+          };
+        });
+
+        const netEqNodes = Array.from(trackedNetEqNodes.values()).map((entry) => ({
+          nodeId: entry.nodeId,
+          name: entry.name,
+          numberOfInputs: entry.node.numberOfInputs,
+          numberOfOutputs: entry.node.numberOfOutputs,
+          channelCount: entry.node.channelCount,
+          ctxState: entry.node.context.state,
+          splicedOutputs: Array.from(entry.chains.values()).map((chain) => ({
+            slotId: chain.slotId,
+            csrc: chain.csrc,
+            outputIndex: chain.outputIndex,
+            uiGain: chain.uiGain,
+            gainParam: Number(chain.gain.gain.value.toFixed(3)),
+            muted: chain.muted,
+            rms: Number(measureWorkletRms(chain).toFixed(4)),
+            destinations: [...chain.destinations],
+          })),
+        }));
+
+        return {
+          diag: (globalWin.__callmixerDiag as () => unknown)(),
+          peers,
+          hostAudioSources,
+          sinkIdElements: sinkElements,
+          netEqNodes,
+        };
       };
-    };
+    }
 
     const resumeOnGesture = (): void => {
       const status = engine.getStatus();
@@ -1300,16 +1327,18 @@ export default defineContentScript({
       trackedHostElements.clear();
       trackedHostAudioSources.clear();
       aliasedManagedTrackIds.clear();
-      trackedPeers.clear();
-      sinkIdElements.clear();
-      workletNodeNames.clear();
+      trackedPeers?.clear();
+      sinkIdElements?.clear();
+      workletNodeNames?.clear();
       trackedNetEqNodes.clear();
       workletChainsBySlotId.clear();
       workletChainsByCsrc.clear();
       workletCsrcPrefs.clear();
       workletSlotPrefs.clear();
-      delete globalWin.__callmixerDiag;
-      delete globalWin.__callmixerDeepDiag;
+      if (IS_DEV) {
+        delete globalWin.__callmixerDiag;
+        delete globalWin.__callmixerDeepDiag;
+      }
       if (silentTrackContext && silentTrackContext.state !== 'closed') {
         void silentTrackContext.close().catch(() => {});
       }
